@@ -55,6 +55,9 @@ pub enum ObjKind {
     // The unrealized tail of an `apply` argument list (see c_apply).
     Spread,
     Regex,
+    // A deftype instance: each field value is held in an atom cell, so
+    // methods can set! fields.
+    Deftype,
 }
 
 // Records, deftypes, reify instances, exceptions and other tagged values.
@@ -1261,6 +1264,10 @@ fn get_in(m: &V, k: &V) -> Option<V> {
         V::Obj(o) if matches!(o.kind, ObjKind::Record | ObjKind::Type) => {
             o.fields.iter().find(|(kk, _)| eq(kk, k)).map(|(_, v)| v.clone())
         }
+        V::Obj(o) if o.kind == ObjKind::Deftype => o.fields.iter().find(|(kk, _)| eq(kk, k)).map(|(_, v)| match v {
+            V::Atom(c) => c.borrow().clone(),
+            other => other.clone(),
+        }),
         V::Atom(c) if matches!(&*c.borrow(), V::Map(_) | V::Vector(_) | V::Set(_)) => {
             get_in(&c.borrow(), k)
         }
@@ -3549,8 +3556,40 @@ pub fn c_rt_record(a: &[V]) -> V {
 // (rt-deftype "ns.Pt" [:x :y] [x y])
 pub fn c_rt_deftype(a: &[V]) -> V {
     let basis = items(&a[1]);
-    let fields = basis.iter().cloned().zip(items(&a[2])).collect();
-    obj(ObjKind::Type, &disp(&a[0]), fields, basis, Vec::new())
+    let fields = basis.iter().cloned().zip(items(&a[2]).into_iter().map(|v| c_atom(&[v]))).collect();
+    obj(ObjKind::Deftype, &disp(&a[0]), fields, basis, Vec::new())
+}
+
+// The cell holding a deftype field, for set! in its methods.
+pub fn c_rt_field_cell(a: &[V]) -> V {
+    match &a[0] {
+        V::Obj(o) if o.kind == ObjKind::Deftype => {
+            o.fields.iter().find(|(k, _)| eq(k, &a[1])).map_or(V::Nil, |(_, c)| c.clone())
+        }
+        _ => V::Nil,
+    }
+}
+
+// (set! (.-field obj) v)
+pub fn c_rt_set_field_B(a: &[V]) -> V {
+    match c_rt_field_cell(&a[..2]) {
+        V::Atom(c) => {
+            *c.borrow_mut() = a[2].clone();
+            a[2].clone()
+        }
+        _ => fail(&format!("set!: no mutable field {} in {}", disp(&a[1]), pr(&a[0], true))),
+    }
+}
+
+// (extend Type Proto {:method f ...}), registered per method name.
+pub fn c_rt_extend_map_B(a: &[V]) -> V {
+    let class = disp(&a[0]);
+    if let V::Map(m) = &a[1] {
+        for (k, f) in m.iter() {
+            c_rt_extend_B(&[s(&class), s(&disp(&c_name(&[k.clone()]))), f.clone()]);
+        }
+    }
+    V::Nil
 }
 
 // (rt-reify ["area" f "scale" g])
@@ -3854,6 +3893,34 @@ pub fn c_rt_new(a: &[V]) -> V {
         }
         "StringBuffer" | "StringBuilder" => c_atom(&[s(&args.iter().map(disp).collect::<String>())]),
         "File" => obj(ObjKind::Type, "File", vec![(kw("path"), args[0].clone())], Vec::new(), Vec::new()),
+        "Date" | "DateTime" => {
+            let ms = args.first().map_or_else(now_millis, to_i64);
+            date(&class, ms)
+        }
+        "Random" => {
+            let seed = args.first().map_or_else(|| now_nanos() as i64, to_i64) as u64;
+            let state = c_atom(&[V::Int((seed ^ 0x5DEE_CE66_D) as i64 | 1)]);
+            obj(ObjKind::Type, "Random", vec![(kw("state"), state)], Vec::new(), Vec::new())
+        }
+        "ArrayList" | "LinkedList" | "Vector" | "ArrayDeque" => {
+            c_atom(&[vecv(args.first().map(items).unwrap_or_default())])
+        }
+        "HashMap" | "LinkedHashMap" | "TreeMap" => {
+            let init = args.first().filter(|m| matches!(m, V::Map(_))).cloned().unwrap_or_else(|| mapv(Vec::new()));
+            c_atom(&[if class == "TreeMap" { sorted_map_of(V::Nil, &items(&init).iter().flat_map(items).collect::<Vec<_>>()) } else { init }])
+        }
+        "HashSet" | "LinkedHashSet" | "TreeSet" => {
+            let xs = args.first().map(items).unwrap_or_default();
+            c_atom(&[if class == "TreeSet" { c_sorted_set(&xs) } else { setv(xs) }])
+        }
+        "Object" => obj(ObjKind::Type, "Object", Vec::new(), Vec::new(), Vec::new()),
+        "RegExp" | "Pattern" => c_re_pattern(args),
+        "Duration" => {
+            let opts = mapv(args.to_vec());
+            let get = |k: &str| match c_get(&[opts.clone(), kw(k)]) { V::Nil => 0, v => to_i64(&v) };
+            let ms = get("milliseconds") + 1000 * (get("seconds") + 60 * (get("minutes") + 60 * (get("hours") + 24 * get("days"))));
+            obj(ObjKind::Type, "Duration", vec![(kw("ms"), V::Int(ms))], Vec::new(), Vec::new())
+        }
         _ => exception(
             &class,
             args.first().cloned().unwrap_or(V::Nil),
@@ -3863,15 +3930,218 @@ pub fn c_rt_new(a: &[V]) -> V {
     }
 }
 
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn date(class: &str, ms: i64) -> V {
+    obj(ObjKind::Type, class, vec![(kw("ms"), V::Int(ms))], Vec::new(), Vec::new())
+}
+
+// Civil date (year, month, day, hour, minute, second, ms) in UTC from epoch
+// milliseconds.
+fn civil(ms: i64) -> (i64, i64, i64, i64, i64, i64, i64) {
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y, m, d, rem / 3_600_000, rem / 60_000 % 60, rem / 1000 % 60, rem % 1000)
+}
+
+fn iso_date(ms: i64) -> String {
+    let (y, mo, d, h, mi, sec, milli) = civil(ms);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", y, mo, d, h, mi, sec, milli)
+}
+
+fn random_next(o: &Obj) -> u64 {
+    let V::Atom(c) = obj_field(o, "state") else { return 0 };
+    let mut x = to_i64(&c.borrow()) as u64;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *c.borrow_mut() = V::Int(x as i64);
+    x
+}
+
+// Methods of the emulated classes (Date, Random, Duration, ...).
+fn class_method(o: &Obj, method: &str, args: &[V]) -> Option<V> {
+    let ms = || to_i64(&obj_field(o, "ms"));
+    let arg_ms = |i: usize| match args.get(i) {
+        Some(V::Obj(x)) => to_i64(&obj_field(x, "ms")),
+        Some(v) => to_i64(v),
+        None => 0,
+    };
+    Some(match (&*o.class, method) {
+        ("Date" | "DateTime", "getTime" | "millisecondsSinceEpoch") => V::Int(ms()),
+        ("Date" | "DateTime", "toString" | "toIso8601String" | "toInstant") => s(&iso_date(ms())),
+        ("Date" | "DateTime", "before" | "isBefore") => V::Bool(ms() < arg_ms(0)),
+        ("Date" | "DateTime", "after" | "isAfter") => V::Bool(ms() > arg_ms(0)),
+        ("Date" | "DateTime", "compareTo") => V::Int((ms() - arg_ms(0)).signum()),
+        ("Date" | "DateTime", "equals") => V::Bool(ms() == arg_ms(0)),
+        ("DateTime", "add") => date("DateTime", ms() + arg_ms(0)),
+        ("DateTime", "subtract") => date("DateTime", ms() - arg_ms(0)),
+        ("DateTime", "difference") => {
+            obj(ObjKind::Type, "Duration", vec![(kw("ms"), V::Int(ms() - arg_ms(0)))], Vec::new(), Vec::new())
+        }
+        ("Date" | "DateTime", m) if matches!(m, "year" | "month" | "day" | "hour" | "minute" | "second" | "millisecond" | "getYear") => {
+            let (y, mo, d, h, mi, sec, milli) = civil(ms());
+            V::Int(match m {
+                "year" => y,
+                "getYear" => y - 1900,
+                "month" => mo,
+                "day" => d,
+                "hour" => h,
+                "minute" => mi,
+                "second" => sec,
+                _ => milli,
+            })
+        }
+        ("Duration", "inMilliseconds" | "toMillis") => V::Int(ms()),
+        ("Duration", "inSeconds" | "getSeconds" | "toSeconds") => V::Int(ms() / 1000),
+        ("Duration", "inMinutes" | "toMinutes") => V::Int(ms() / 60_000),
+        ("Duration", "inHours" | "toHours") => V::Int(ms() / 3_600_000),
+        ("Duration", "inDays" | "toDays") => V::Int(ms() / 86_400_000),
+        ("Random", "nextInt") => match args.first() {
+            Some(n) => V::Int((random_next(o) % to_i64(n).max(1) as u64) as i64),
+            None => V::Int(random_next(o) as i32 as i64),
+        },
+        ("Random", "nextLong") => V::Int(random_next(o) as i64),
+        ("Random", "nextDouble") => V::Float((random_next(o) >> 11) as f64 / (1u64 << 53) as f64),
+        ("Random", "nextBool" | "nextBoolean") => V::Bool(random_next(o) & 1 == 1),
+        ("Object", "toString") => s(&format!("java.lang.Object@{:x}", o as *const Obj as usize & 0xffffff)),
+        (_, "hashCode") => V::Int(o as *const Obj as usize as i64 & 0x7fff_ffff),
+        (_, "getClass" | "runtimeType") => s(&o.class),
+        _ => return None,
+    })
+}
+
+fn java_format(fmt: &str, args: &[V]) -> String {
+    let cs: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut n = 0;
+    while i < cs.len() {
+        if cs[i] != '%' || i + 1 >= cs.len() {
+            out.push(cs[i]);
+            i += 1;
+            continue;
+        }
+        // %[flags][width][.precision]conversion
+        let mut j = i + 1;
+        let mut spec = String::new();
+        while j < cs.len() && "-0+ ,#.0123456789".contains(cs[j]) {
+            spec.push(cs[j]);
+            j += 1;
+        }
+        let Some(&conv) = cs.get(j) else { break };
+        let left = spec.contains('-');
+        let zero = spec.starts_with('0') || spec.starts_with("-0");
+        let (w, p) = match spec.trim_start_matches(['-', '0', '+', ' ', ',', '#']).split_once('.') {
+            Some((w, p)) => (w.parse::<usize>().unwrap_or(0), p.parse::<usize>().ok()),
+            None => (spec.trim_start_matches(['-', '0', '+', ' ', ',', '#']).parse::<usize>().unwrap_or(0), None),
+        };
+        let arg = args.get(n).cloned().unwrap_or(V::Nil);
+        let body = match conv {
+            '%' => "%".to_string(),
+            'n' => "\n".to_string(),
+            'd' => {
+                n += 1;
+                let v = to_i64(&arg);
+                if spec.contains('+') && v >= 0 { format!("+{}", v) } else { v.to_string() }
+            }
+            'f' | 'e' => {
+                n += 1;
+                let prec = p.unwrap_or(6);
+                if conv == 'f' { format!("{:.*}", prec, num(&arg)) } else { format!("{:.*e}", prec, num(&arg)) }
+            }
+            'x' | 'X' => {
+                n += 1;
+                let h = format!("{:x}", to_i64(&arg));
+                if conv == 'X' { h.to_uppercase() } else { h }
+            }
+            'o' => {
+                n += 1;
+                format!("{:o}", to_i64(&arg))
+            }
+            'b' => {
+                n += 1;
+                truthy(&arg).to_string()
+            }
+            'c' => {
+                n += 1;
+                disp(&arg)
+            }
+            _ => {
+                n += 1;
+                let t = disp(&arg);
+                match p {
+                    Some(p) => t.chars().take(p).collect(),
+                    None => t,
+                }
+            }
+        };
+        let len = body.chars().count();
+        if len < w {
+            let pad = w - len;
+            if left {
+                out.push_str(&body);
+                out.push_str(&" ".repeat(pad));
+            } else if zero && conv != 's' {
+                let (sign, digits) = if body.starts_with(['-', '+']) { body.split_at(1) } else { ("", body.as_str()) };
+                out.push_str(sign);
+                out.push_str(&"0".repeat(pad));
+                out.push_str(digits);
+            } else {
+                out.push_str(&" ".repeat(pad));
+                out.push_str(&body);
+            }
+        } else {
+            out.push_str(&body);
+        }
+        i = j + 1;
+    }
+    out
+}
+
+pub fn c_format(a: &[V]) -> V {
+    s(&java_format(&disp(&a[0]), &a[1..]))
+}
+
 // (rt-static-field "Math/PI"), (rt-static-field "io/FileMode.write")
 pub fn c_rt_static_field(a: &[V]) -> V {
     let name = disp(&a[0]);
     let member = name.split_once('/').map_or(name.as_str(), |(_, m)| m);
     match member {
-        "PI" => V::Float(std::f64::consts::PI),
-        "E" => V::Float(std::f64::consts::E),
+        "PI" | "pi" => V::Float(std::f64::consts::PI),
+        "E" | "e" => V::Float(std::f64::consts::E),
+        "MAX_VALUE" if name.starts_with("Integer") => V::Int(i32::MAX as i64),
+        "MIN_VALUE" if name.starts_with("Integer") => V::Int(i32::MIN as i64),
+        "MAX_VALUE" if name.starts_with("Double") => V::Float(f64::MAX),
+        "MIN_VALUE" if name.starts_with("Double") => V::Float(f64::MIN_POSITIVE),
         "MAX_VALUE" => V::Int(i64::MAX),
         "MIN_VALUE" => V::Int(i64::MIN),
+        "POSITIVE_INFINITY" | "infinity" => V::Float(f64::INFINITY),
+        "NEGATIVE_INFINITY" | "negativeInfinity" => V::Float(f64::NEG_INFINITY),
+        "NaN" | "nan" => V::Float(f64::NAN),
+        "out" | "err" if name.starts_with("System") => s(member),
+        "separator" => s("/"),
         _ if member.contains('.') => s(member),
         _ => fail(&format!("interop field '{}' is not supported", name)),
     }
@@ -3945,15 +4215,145 @@ pub fn c_rt_static(a: &[V]) -> V {
         "Math/round" => V::Int(num(&args[0]).round() as i64),
         "Integer/parseInt" | "Long/parseLong" | "int/parse" => c_parse_long(args),
         "Double/parseDouble" | "double/parse" => c_parse_double(args),
-        "String/valueOf" => s(&disp(&args[0])),
+        "String/valueOf" | "Integer/toString" | "Long/toString" | "Double/toString" => match args.get(1) {
+            Some(radix) => s(&to_radix(to_i64(&args[0]), to_i64(radix) as u32)),
+            None => s(&disp(&args[0])),
+        },
+        "String/join" => str_join(&[args[0].clone(), if args.len() == 2 && !matches!(args[1], V::Str(_)) { args[1].clone() } else { vecv(args[1..].to_vec()) }]),
+        "String/format" => c_format(args),
+        "Integer/toBinaryString" | "Long/toBinaryString" => s(&format!("{:b}", to_i64(&args[0]))),
+        "Integer/toHexString" | "Long/toHexString" => s(&format!("{:x}", to_i64(&args[0]))),
+        "Integer/toOctalString" | "Long/toOctalString" => s(&format!("{:o}", to_i64(&args[0]))),
+        "Integer/valueOf" | "Long/valueOf" => match &args[0] {
+            V::Str(_) => c_parse_long(args),
+            other => V::Int(to_i64(other)),
+        },
+        "Boolean/parseBoolean" => V::Bool(disp(&args[0]).eq_ignore_ascii_case("true")),
+        "Character/isDigit" => V::Bool(char_arg(&args[0]).is_ascii_digit()),
+        "Character/isLetter" => V::Bool(char_arg(&args[0]).is_alphabetic()),
+        "Character/isLetterOrDigit" => V::Bool(char_arg(&args[0]).is_alphanumeric()),
+        "Character/isWhitespace" => V::Bool(char_arg(&args[0]).is_whitespace()),
+        "Character/isUpperCase" => V::Bool(char_arg(&args[0]).is_uppercase()),
+        "Character/isLowerCase" => V::Bool(char_arg(&args[0]).is_lowercase()),
+        "Character/toUpperCase" => V::Char(char_arg(&args[0]).to_uppercase().next().unwrap_or(' ')),
+        "Character/toLowerCase" => V::Char(char_arg(&args[0]).to_lowercase().next().unwrap_or(' ')),
+        "Character/getNumericValue" => V::Int(char_arg(&args[0]).to_digit(36).map_or(-1, |d| d as i64)),
+        "Math/max" => c_max(args),
+        "Math/min" => c_min(args),
+        "Math/sin" => V::Float(num(&args[0]).sin()),
+        "Math/cos" => V::Float(num(&args[0]).cos()),
+        "Math/tan" => V::Float(num(&args[0]).tan()),
+        "Math/atan" => V::Float(num(&args[0]).atan()),
+        "Math/atan2" => V::Float(num(&args[0]).atan2(num(&args[1]))),
+        "Math/log" => V::Float(num(&args[0]).ln()),
+        "Math/log10" => V::Float(num(&args[0]).log10()),
+        "Math/exp" => V::Float(num(&args[0]).exp()),
+        "Math/signum" => V::Float(num(&args[0]).signum()),
+        "Math/hypot" => V::Float(num(&args[0]).hypot(num(&args[1]))),
+        "Math/cbrt" => V::Float(num(&args[0]).cbrt()),
+        "Math/random" => c_rand(&[]),
+        "Math/floorDiv" => V::Int(to_i64(&args[0]).div_euclid(to_i64(&args[1]))),
+        "Math/floorMod" => V::Int(to_i64(&args[0]).rem_euclid(to_i64(&args[1]))),
+        "System/getenv" => match args.first() {
+            Some(k) => std::env::var(disp(k)).map_or(V::Nil, |v| s(&v)),
+            None => mapv(std::env::vars().flat_map(|(k, v)| [s(&k), s(&v)]).collect()),
+        },
+        "System/getProperty" => match disp(&args[0]).as_str() {
+            "user.dir" => std::env::current_dir().map_or(V::Nil, |d| s(&d.display().to_string())),
+            "line.separator" => s("\n"),
+            "os.name" => s(std::env::consts::OS),
+            _ => args.get(1).cloned().unwrap_or(V::Nil),
+        },
+        "System/exit" => c_exit(args),
+        "System/nanoTime" => V::Int(now_nanos() as i64),
+        "Thread/sleep" => {
+            std::thread::sleep(std::time::Duration::from_millis(to_i64(&args[0]).max(0) as u64));
+            V::Nil
+        }
+        "DateTime/now" | "Instant/now" => date("DateTime", now_millis()),
+        "DateTime/fromMillisecondsSinceEpoch" | "Instant/ofEpochMilli" => date("DateTime", to_i64(&args[0])),
+        "DateTime/parse" | "Instant/parse" => date("DateTime", parse_iso(&disp(&args[0]))),
+        "UUID/randomUUID" => {
+            let a = now_nanos() as u64 ^ (c_rand(&[]).to_bits_hash());
+            let b = a.rotate_left(29) ^ 0x9E37_79B9_7F4A_7C15;
+            s(&format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}", a >> 32, (a >> 16) & 0xffff, a & 0xfff, (b >> 48) & 0x3fff | 0x8000, b & 0xffff_ffff_ffff))
+        }
+        "Objects/equals" => V::Bool(eq(&args[0], &args[1])),
+        "Objects/hash" => c_hash(&[vecv(args.to_vec())]),
+        "Arrays/asList" | "List/of" => vecv(if args.len() == 1 { items(&args[0]) } else { args.to_vec() }),
+        "Collections/sort" => {
+            if let V::Atom(c) = &args[0] {
+                let sorted = c_vec(&[c_sort(&[c.borrow().clone()])]);
+                *c.borrow_mut() = sorted;
+            }
+            V::Nil
+        }
         "System/currentTimeMillis" => V::Int(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0),
         ),
+        // (Integer/MAX_VALUE) reads a field.
+        _ if args.is_empty() => c_rt_static_field(&a[..1]),
         _ => fail(&format!("interop '{}' is not supported", name)),
     }
+}
+
+fn char_arg(v: &V) -> char {
+    match v {
+        V::Char(c) => *c,
+        V::Int(i) => char::from_u32(*i as u32).unwrap_or('\0'),
+        other => disp(other).chars().next().unwrap_or('\0'),
+    }
+}
+
+fn to_radix(mut n: i64, radix: u32) -> String {
+    if !(2..=36).contains(&radix) || n == 0 {
+        return n.to_string();
+    }
+    let neg = n < 0;
+    let mut out = Vec::new();
+    while n != 0 {
+        out.push(std::char::from_digit((n % radix as i64).unsigned_abs() as u32, radix).unwrap());
+        n /= radix as i64;
+    }
+    if neg {
+        out.push('-');
+    }
+    out.iter().rev().collect()
+}
+
+trait BitsHash {
+    fn to_bits_hash(&self) -> u64;
+}
+
+impl BitsHash for V {
+    fn to_bits_hash(&self) -> u64 {
+        match self {
+            V::Float(f) => f.to_bits(),
+            other => hash_key(other),
+        }
+    }
+}
+
+// "2024-01-15", "2024-01-15T10:30:00Z" or with milliseconds, as UTC.
+fn parse_iso(t: &str) -> i64 {
+    let digits: Vec<i64> = t
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.parse().unwrap_or(0))
+        .collect();
+    let get = |i: usize| digits.get(i).copied().unwrap_or(0);
+    let (y, m, d) = (get(0), get(1).max(1), get(2).max(1));
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400_000 + get(3) * 3_600_000 + get(4) * 60_000 + get(5) * 1000 + get(6)
 }
 
 // (rt-invoke "method" target args...) for `(.method target args...)`.
@@ -3962,6 +4362,13 @@ pub fn c_rt_invoke(a: &[V]) -> V {
     let target = &a[1];
     let args = &a[2..];
     if let Some(field) = method.strip_prefix('-') {
+        if let V::Obj(o) = target {
+            if o.kind == ObjKind::Type {
+                if let Some(r) = class_method(o, field, args) {
+                    return r;
+                }
+            }
+        }
         return c_get(&[target.clone(), kw(field)]);
     }
     if let Some(r) = file_method(&method, target, args) {
@@ -3982,7 +4389,10 @@ pub fn c_rt_invoke(a: &[V]) -> V {
             return call(&f, &all);
         }
         if args.is_empty() && o.fields.iter().any(|(k, _)| matches!(k, V::Kw(n) if **n == *method)) {
-            return obj_field(o, &method);
+            return get_in(target, &kw(&method)).unwrap_or(V::Nil);
+        }
+        if let Some(r) = class_method(o, &method, args) {
+            return r;
         }
         if method == "toString" {
             return s(&disp(target));
@@ -4016,7 +4426,131 @@ pub fn c_rt_invoke(a: &[V]) -> V {
                 None => V::Int(-1),
             }
         }
-        ("replaceAll", V::Str(_)) => str_replace(&[target.clone(), arg(0), arg(1)]),
+        ("replaceAll", V::Str(_)) => {
+            str_replace(&[target.clone(), if is_regex(&arg(0)) { arg(0) } else { c_re_pattern(&[arg(0)]) }, arg(1)])
+        }
+        ("replace", V::Str(_)) => str_replace(&[target.clone(), s(&disp(&arg(0))), s(&disp(&arg(1)))]),
+        ("replaceFirst", V::Str(_)) => {
+            str_replace_first(&[target.clone(), if is_regex(&arg(0)) { arg(0) } else { c_re_pattern(&[arg(0)]) }, arg(1)])
+        }
+        ("matches", V::Str(_)) => V::Bool(!matches!(c_re_matches(&[c_re_pattern(&[arg(0)]), target.clone()]), V::Nil)),
+        ("charAt", V::Str(st)) => st.chars().nth(to_i64(&arg(0)) as usize).map_or_else(|| fail("String index out of range"), V::Char),
+        ("codeUnitAt" | "codePointAt", V::Str(st)) => {
+            st.chars().nth(to_i64(&arg(0)) as usize).map_or_else(|| fail("String index out of range"), |c| V::Int(c as i64))
+        }
+        ("lastIndexOf", V::Str(st)) => {
+            let needle = disp(&arg(0));
+            match st.rfind(needle.as_str()) {
+                Some(i) => V::Int(st[..i].chars().count() as i64),
+                None => V::Int(-1),
+            }
+        }
+        ("padLeft" | "padRight", V::Str(st)) => {
+            let w = to_i64(&arg(0)).max(0) as usize;
+            let fill = if args.len() > 1 { disp(&arg(1)) } else { " ".to_string() };
+            let n = st.chars().count();
+            let pad = fill.repeat(w.saturating_sub(n));
+            s(&if method == "padLeft" { format!("{}{}", pad, st) } else { format!("{}{}", st, pad) })
+        }
+        ("trimLeft" | "stripLeading", V::Str(_)) => str_triml(&[target.clone()]),
+        ("trimRight" | "stripTrailing", V::Str(_)) => str_trimr(&[target.clone()]),
+        ("strip", V::Str(_)) => str_trim(&[target.clone()]),
+        ("isBlank", V::Str(_)) => str_blank_Q(&[target.clone()]),
+        ("repeat", V::Str(st)) => s(&st.repeat(to_i64(&arg(0)).max(0) as usize)),
+        ("concat", V::Str(st)) => s(&format!("{}{}", st, disp(&arg(0)))),
+        ("equalsIgnoreCase", V::Str(st)) => V::Bool(st.to_lowercase() == disp(&arg(0)).to_lowercase()),
+        ("toCharArray" | "split('')", V::Str(st)) => vecv(st.chars().map(V::Char).collect()),
+        ("chars" | "codeUnits" | "runes", V::Str(st)) => vecv(st.chars().map(|c| V::Int(c as i64)).collect()),
+        ("compareTo", _) => c_compare(&[target.clone(), arg(0)]),
+        ("equals", _) => V::Bool(eq(target, &arg(0))),
+        ("hashCode", _) => c_hash(&[target.clone()]),
+        ("getClass" | "runtimeType", _) => c_type(&[target.clone()]),
+        ("intValue" | "longValue", _) => V::Int(to_i64(target)),
+        ("doubleValue" | "floatValue", _) => V::Float(num(target)),
+        ("isNaN", _) => V::Bool(num(target).is_nan()),
+        ("isInfinite", _) => V::Bool(num(target).is_infinite()),
+        ("toStringAsFixed", _) => s(&format!("{:.*}", to_i64(&arg(0)).max(0) as usize, num(target))),
+        ("size", _) => c_count(&[target.clone()]),
+        ("get", V::Atom(c)) | ("elementAt", V::Atom(c)) => c_get(&[c.borrow().clone(), arg(0)]),
+        ("get" | "elementAt", _) => c_get(&[target.clone(), arg(0)]),
+        ("containsKey", V::Atom(c)) => c_contains_Q(&[c.borrow().clone(), arg(0)]),
+        ("containsKey", _) => c_contains_Q(&[target.clone(), arg(0)]),
+        ("contains", V::Atom(c)) => {
+            let coll = c.borrow().clone();
+            match &coll {
+                V::Set(_) | V::Map(_) => c_contains_Q(&[coll.clone(), arg(0)]),
+                _ => V::Bool(items(&coll).iter().any(|x| eq(x, &arg(0)))),
+            }
+        }
+        ("put", V::Atom(c)) => {
+            let old = c.borrow().clone();
+            let prev = c_get(&[old.clone(), arg(0)]);
+            *c.borrow_mut() = c_assoc(&[old, arg(0), arg(1)]);
+            prev
+        }
+        ("set", V::Atom(c)) => {
+            let old = c.borrow().clone();
+            let prev = c_get(&[old.clone(), arg(0)]);
+            *c.borrow_mut() = c_assoc(&[old, arg(0), arg(1)]);
+            prev
+        }
+        ("remove", V::Atom(c)) => {
+            let old = c.borrow().clone();
+            let (new, prev) = match &old {
+                V::Map(_) => (c_dissoc(&[old.clone(), arg(0)]), c_get(&[old.clone(), arg(0)])),
+                V::Set(_) => (c_disj(&[old.clone(), arg(0)]), c_contains_Q(&[old.clone(), arg(0)])),
+                V::Vector(xs) => {
+                    let i = to_i64(&arg(0)) as usize;
+                    let mut ys = (**xs).clone();
+                    if i >= ys.len() {
+                        fail("Index out of range");
+                    }
+                    let prev = ys.remove(i);
+                    (vecv(ys), prev)
+                }
+                _ => (old.clone(), V::Nil),
+            };
+            *c.borrow_mut() = new;
+            prev
+        }
+        ("clear", V::Atom(c)) => {
+            let empty = c_empty(&[c.borrow().clone()]);
+            *c.borrow_mut() = empty;
+            V::Nil
+        }
+        ("keySet" | "keys", V::Atom(c)) => setv(items(&c_keys(&[c.borrow().clone()]))),
+        ("values", V::Atom(c)) => vecv(items(&c_vals(&[c.borrow().clone()]))),
+        ("length", V::Atom(c)) => match &*c.borrow() {
+            V::Str(st) => V::Int(st.chars().count() as i64),
+            other => c_count(&[other.clone()]),
+        },
+        ("insert", V::Atom(c)) => {
+            let old = c.borrow().clone();
+            let at = to_i64(&arg(0)) as usize;
+            let new = match &old {
+                V::Str(st) => {
+                    let mut cs: Vec<char> = st.chars().collect();
+                    let ins: Vec<char> = disp(&arg(1)).chars().collect();
+                    cs.splice(at.min(cs.len())..at.min(cs.len()), ins);
+                    s(&cs.into_iter().collect::<String>())
+                }
+                other => {
+                    let mut xs = items(other);
+                    xs.insert(at.min(xs.len()), arg(1));
+                    vecv(xs)
+                }
+            };
+            *c.borrow_mut() = new;
+            target.clone()
+        }
+        ("reverse", V::Atom(c)) => {
+            let old = c.borrow().clone();
+            *c.borrow_mut() = match &old {
+                V::Str(st) => s(&st.chars().rev().collect::<String>()),
+                other => vecv(items(other).into_iter().rev().collect()),
+            };
+            target.clone()
+        }
         ("length", _) => c_count(&[target.clone()]),
         ("map", _) => listv(items(target).into_iter().map(|x| call(&arg(0), &[x])).collect()),
         ("where" | "filter", _) => c_filter(&[arg(0), target.clone()]),

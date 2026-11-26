@@ -810,7 +810,7 @@ pub fn expand_program(forms: Vec<Form>, base_dir: &Path) -> R<Vec<Form>> {
     if map.is_empty() {
         out.extend(expanded);
     } else {
-        let r = link::Renamer { map: &map };
+        let r = link::Renamer { map: &map, cells: None };
         out.extend(expanded.iter().map(|f| r.form(f, &HashSet::new())));
     }
     Ok(out)
@@ -862,7 +862,7 @@ impl Linker {
         let expanded = expand_namespace(forms).map_err(in_file)?;
         let names = link::defined_names(&expanded);
         let map = link::renames(Some((lib, &names)), &reqs, &self.exports);
-        let r = link::Renamer { map: &map };
+        let r = link::Renamer { map: &map, cells: None };
         for f in &expanded {
             let K::List(xs) = &f.k else {
                 self.out.push(r.form(f, &HashSet::new()));

@@ -235,6 +235,9 @@ pub fn library_ns_form(f: &Form, reqs: &[Require]) -> Form {
 
 pub struct Renamer<'a> {
     pub map: &'a HashMap<String, String>,
+    /// Mutable deftype fields in a method body: the field symbol reads its
+    /// cell, and `(set! field v)` writes it.
+    pub cells: Option<&'a HashMap<String, Form>>,
 }
 
 type Locals = HashSet<String>;
@@ -265,6 +268,10 @@ impl Renamer<'_> {
 
     pub fn form(&self, f: &Form, locals: &Locals) -> Form {
         match &f.k {
+            K::Sym(s) if !locals.contains(s) && self.cells.is_some_and(|c| c.contains_key(s)) => {
+                let cell = self.cells.unwrap()[s].clone();
+                self.with(f, K::List(vec![self.with(f, K::Sym("deref".into())), cell]))
+            }
             K::Sym(s) => match self.sym(s, locals) {
                 Some(t) => self.with(f, K::Sym(t)),
                 None => f.clone(),
@@ -283,6 +290,14 @@ impl Renamer<'_> {
         let name = xs.first().and_then(sym_name).filter(|n| !locals.contains(*n));
         let k = match name {
             Some("quote") => return f.clone(),
+            Some("set!") if xs.len() == 3 => match (sym_name(&xs[1]), self.cells) {
+                (Some(field), Some(cells)) if !locals.contains(field) && cells.contains_key(field) => K::List(vec![
+                    self.with(&xs[0], K::Sym("reset!".into())),
+                    cells[field].clone(),
+                    self.form(&xs[2], locals),
+                ]),
+                _ => K::List(self.all(xs, locals)),
+            },
             Some("fn" | "fn*") => {
                 let mut inner = locals.clone();
                 let mut out = vec![xs[0].clone()];

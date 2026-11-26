@@ -7,7 +7,7 @@
 //! interop rewrite to calls of `rt-*` runtime functions.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::reader::{Form, K};
 
@@ -269,6 +269,36 @@ pub fn builtin(f: &Form, name: &str, xs: &[Form]) -> R<Option<Form>> {
             }
             b.list(out)
         }
+        // (extend Type Proto {:m f ...} Proto2 {...})
+        "extend" => {
+            let Some(t) = args.first() else { return err(f, "extend needs a type") };
+            let mut out = vec![b.sym("do")];
+            for pair in args[1..].chunks(2) {
+                if let Some(m) = pair.get(1) {
+                    out.push(b.call("rt-extend-map!", vec![b.str(&type_name(t)), m.clone()]));
+                }
+            }
+            b.list(out)
+        }
+        // (set! (.-field obj) v) and (set! (. obj -field) v); a deftype
+        // method's own fields are handled in method_fn.
+        "set!" if args.len() == 2 => {
+            let target = match &args[0].k {
+                K::List(parts) => match parts.first().and_then(sym_name) {
+                    Some(m) if m.starts_with(".-") && parts.len() == 2 => Some((parts[1].clone(), &m[2..])),
+                    Some(".") if parts.len() == 3 => match sym_name(&parts[2]) {
+                        Some(fld) => Some((parts[1].clone(), fld.trim_start_matches('-'))),
+                        None => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            match target {
+                Some((obj, fld)) => b.call("rt-set-field!", vec![obj, b.kw(fld), args[1].clone()]),
+                None => return err(f, "set! target must be a deftype field or (.-field obj)"),
+            }
+        }
         "reify" => {
             let mut pairs = Vec::new();
             for (method, clauses) in group_methods(args)? {
@@ -380,7 +410,12 @@ fn constructor(b: &B, f: &Form, class: &str, args: &[Form]) -> R<Form> {
     let short = class.rsplit(['.', '/']).next().unwrap_or(class);
     let known = short.ends_with("Exception")
         || short.ends_with("Error")
-        || matches!(short, "Throwable" | "ExceptionInfo" | "Uri" | "StringBuffer" | "StringBuilder" | "File");
+        || matches!(
+            short,
+            "Throwable" | "ExceptionInfo" | "Uri" | "StringBuffer" | "StringBuilder" | "File" | "Date" | "DateTime"
+                | "Random" | "ArrayList" | "LinkedList" | "Vector" | "ArrayDeque" | "HashMap" | "LinkedHashMap"
+                | "TreeMap" | "HashSet" | "LinkedHashSet" | "TreeSet" | "Object" | "RegExp" | "Pattern" | "Duration"
+        );
     if !known {
         return err(f, format!("interop constructor '{}.' is not supported", class));
     }
@@ -553,7 +588,7 @@ fn defrecord(b: &B, f: &Form, record: bool, args: &[Form]) -> R<Form> {
             b.call(ctor, vec![b.str(&class), basis, m]),
         ]));
     }
-    out.extend(extend_methods(b, &class, &args[2..], Some(&fields))?);
+    out.extend(extend_methods(b, &class, &args[2..], Some((&fields, !record)))?);
     Ok(b.list(out))
 }
 
@@ -603,8 +638,9 @@ fn group_methods(specs: &[Form]) -> R<Vec<(String, Vec<(Vec<Form>, Vec<Form>)>)>
 }
 
 /// A multi-arity `fn` for one method. With `fields`, the record's fields are
-/// bound from the first argument before the parameters.
-fn method_fn(b: &B, clauses: &[(Vec<Form>, Vec<Form>)], fields: Option<&[String]>) -> Form {
+/// bound from the first argument before the parameters; a deftype's fields
+/// (`mutable`) are read from their cells, so `(set! field v)` works.
+fn method_fn(b: &B, clauses: &[(Vec<Form>, Vec<Form>)], fields: Option<(&[String], bool)>) -> Form {
     let mut out = vec![b.sym("fn")];
     for (params, body) in clauses {
         let clause = match fields {
@@ -613,22 +649,37 @@ fn method_fn(b: &B, clauses: &[(Vec<Form>, Vec<Form>)], fields: Option<&[String]
                 c.extend(body.iter().cloned());
                 b.list(c)
             }
-            Some(fields) => {
+            Some((fields, mutable)) => {
                 let gs: Vec<Form> = params.iter().map(|_| b.gensym("p")).collect();
-                let mut bindings = Vec::new();
+                let mut field_binds = Vec::new();
+                let mut cells = HashMap::new();
                 if let Some(this) = gs.first() {
                     for fld in fields {
-                        bindings.push(b.sym(fld));
-                        bindings.push(b.call("get", vec![this.clone(), b.kw(fld)]));
+                        if mutable {
+                            let cell = b.gensym(&format!("{}-cell", fld));
+                            field_binds.push(cell.clone());
+                            field_binds.push(b.call("rt-field-cell", vec![this.clone(), b.kw(fld)]));
+                            cells.insert(fld.clone(), cell);
+                        } else {
+                            field_binds.push(b.sym(fld));
+                            field_binds.push(b.call("get", vec![this.clone(), b.kw(fld)]));
+                        }
                     }
                 }
+                let mut param_binds = Vec::new();
                 for (p, g) in params.iter().zip(gs.iter()) {
-                    bindings.push(p.clone());
-                    bindings.push(g.clone());
+                    param_binds.push(p.clone());
+                    param_binds.push(g.clone());
                 }
-                let mut let_form = vec![b.sym("let"), b.vec(bindings)];
-                let_form.extend(body.iter().cloned());
-                b.list(vec![b.vec(gs), b.list(let_form)])
+                let mut inner = vec![b.sym("let"), b.vec(param_binds)];
+                inner.extend(body.iter().cloned());
+                let mut inner = b.list(inner);
+                if mutable {
+                    let no_renames = HashMap::new();
+                    let r = crate::link::Renamer { map: &no_renames, cells: Some(&cells) };
+                    inner = r.form(&inner, &Default::default());
+                }
+                b.list(vec![b.vec(gs), b.list(vec![b.sym("let"), b.vec(field_binds), inner])])
             }
         };
         out.push(clause);
@@ -636,7 +687,7 @@ fn method_fn(b: &B, clauses: &[(Vec<Form>, Vec<Form>)], fields: Option<&[String]
     b.list(out)
 }
 
-fn extend_methods(b: &B, type_key: &str, specs: &[Form], fields: Option<&[String]>) -> R<Vec<Form>> {
+fn extend_methods(b: &B, type_key: &str, specs: &[Form], fields: Option<(&[String], bool)>) -> R<Vec<Form>> {
     let mut out = Vec::new();
     for (method, clauses) in group_methods(specs)? {
         out.push(b.call("rt-extend!", vec![b.str(type_key), b.str(&method), method_fn(b, &clauses, fields)]));

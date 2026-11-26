@@ -163,8 +163,9 @@ fn compiles_records_protocols_and_constructors() {
 
 #[test]
 fn rejects_unknown_interop() {
-    let e = compile("(defn main [] (java.util.Date.))").unwrap_err();
-    assert!(e.contains("interop constructor 'java.util.Date.' is not supported"), "{e}");
+    let e = compile("(defn main [] (java.awt.Robot.))").unwrap_err();
+    assert!(e.contains("interop constructor 'java.awt.Robot.' is not supported"), "{e}");
+    assert!(compile("(defn main [] (java.util.Date. 0))").is_ok());
 }
 
 #[test]
