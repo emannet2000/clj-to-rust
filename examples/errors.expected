@@ -1,5 +1,5 @@
 cleanup
-5.0
+5
 caught: Exception: divide by zero
 cleanup
 :error

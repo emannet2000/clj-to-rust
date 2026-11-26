@@ -28,6 +28,41 @@ pub enum V {
     Set(Rc<Vec<V>>),
     Fn(Rc<dyn Fn(&[V]) -> V>),
     Atom(Rc<RefCell<V>>),
+    Lazy(Rc<LazySeq>),
+    Obj(Rc<Obj>),
+}
+
+// A lazy sequence: an unrealized step or its cached result, where a step is
+// None (empty) or Some((first, rest)).
+pub struct LazySeq {
+    state: RefCell<LazyState>,
+}
+
+enum LazyState {
+    Pending(Box<dyn FnOnce() -> Option<(V, V)>>),
+    Done(Option<(V, V)>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ObjKind {
+    Record,
+    Type,
+    Reify,
+    Exception,
+    Protocol,
+    Reduced,
+    Delay,
+}
+
+// Records, deftypes, reify instances, exceptions and other tagged values.
+// `fields` is an ordered map; `basis` lists a record's declared fields;
+// `methods` holds a reify's own protocol methods.
+pub struct Obj {
+    pub kind: ObjKind,
+    pub class: Rc<str>,
+    pub fields: Rc<Vec<(V, V)>>,
+    pub basis: Rc<Vec<V>>,
+    pub methods: Rc<Vec<(Rc<str>, V)>>,
 }
 
 // ---- exceptions -----------------------------------------------------------
@@ -150,6 +185,18 @@ pub fn eq(a: &V, b: &V) -> bool {
         }
         (V::Fn(x), V::Fn(y)) => Rc::ptr_eq(x, y),
         (V::Atom(x), V::Atom(y)) => Rc::ptr_eq(x, y),
+        (V::Lazy(_), V::Lazy(_) | V::Vector(_) | V::List(_))
+        | (V::Vector(_) | V::List(_), V::Lazy(_)) => {
+            let (x, y) = (realize(a), realize(b));
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| eq(p, q))
+        }
+        (V::Obj(x), V::Obj(y)) => {
+            Rc::ptr_eq(x, y)
+                || x.kind == ObjKind::Record
+                    && y.kind == ObjKind::Record
+                    && x.class == y.class
+                    && eq(&V::Map(x.fields.clone()), &V::Map(y.fields.clone()))
+        }
         _ => false,
     }
 }
@@ -181,6 +228,14 @@ fn seq_cow(v: &V) -> Cow<'_, [V]> {
                 .collect(),
         ),
         V::Str(s) => Cow::Owned(s.chars().map(V::Char).collect()),
+        V::Lazy(_) => Cow::Owned(realize(v)),
+        V::Obj(o) if o.kind == ObjKind::Record => Cow::Owned(
+            o.fields
+                .iter()
+                .map(|(k, v)| vecv(vec![k.clone(), v.clone()]))
+                .collect(),
+        ),
+        V::Atom(c) => Cow::Owned(items(&c.borrow())),
         _ => fail("Don't know how to create ISeq from value"),
     }
 }
@@ -259,6 +314,8 @@ pub fn pr(v: &V, readably: bool) -> String {
         }
         V::Fn(_) => "#object[fn]".to_string(),
         V::Atom(a) => format!("#atom[{}]", pr(&a.borrow(), readably)),
+        V::Lazy(_) => format!("({})", join_pr(&items(v), true, " ")),
+        V::Obj(o) => pr_obj(o, readably),
     }
 }
 
@@ -306,13 +363,7 @@ pub fn call(f: &V, args: &[V]) -> V {
             }
             None => V::Nil,
         },
-        V::Set(_) => {
-            if get_in(f, &args[0]).is_some() {
-                args[0].clone()
-            } else {
-                V::Nil
-            }
-        }
+        V::Set(_) => get_in(f, &args[0]).unwrap_or_else(|| args.get(1).cloned().unwrap_or(V::Nil)),
         _ => fail("Value is not callable"),
     }
 }
@@ -537,7 +588,7 @@ pub fn c_symbol_Q(a: &[V]) -> V {
 }
 
 pub fn c_map_Q(a: &[V]) -> V {
-    V::Bool(matches!(a[0], V::Map(_)))
+    V::Bool(matches!(a[0], V::Map(_)) || is_record(&a[0]))
 }
 
 pub fn c_vector_Q(a: &[V]) -> V {
@@ -553,11 +604,11 @@ pub fn c_set_Q(a: &[V]) -> V {
 }
 
 pub fn c_coll_Q(a: &[V]) -> V {
-    V::Bool(matches!(a[0], V::Vector(_) | V::List(_) | V::Set(_) | V::Map(_)))
+    V::Bool(matches!(a[0], V::Vector(_) | V::List(_) | V::Set(_) | V::Map(_) | V::Lazy(_)) || is_record(&a[0]))
 }
 
 pub fn c_seq_Q(a: &[V]) -> V {
-    V::Bool(matches!(a[0], V::List(_)))
+    V::Bool(matches!(a[0], V::List(_) | V::Lazy(_)))
 }
 
 pub fn c_fn_Q(a: &[V]) -> V {
@@ -565,6 +616,9 @@ pub fn c_fn_Q(a: &[V]) -> V {
 }
 
 pub fn c_empty_Q(a: &[V]) -> V {
+    if is_lazy(&a[0]) {
+        return V::Bool(seq_step(&a[0]).is_none());
+    }
     V::Bool(seq_cow(&a[0]).is_empty())
 }
 
@@ -650,6 +704,9 @@ pub fn c_set(a: &[V]) -> V {
 }
 
 pub fn c_cons(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        return cons_cell(a[0].clone(), a[1].clone());
+    }
     let mut xs = vec![a[0].clone()];
     xs.extend(items(&a[1]));
     listv(xs)
@@ -663,6 +720,12 @@ fn get_in(m: &V, k: &V) -> Option<V> {
             _ => None,
         },
         V::Set(xs) => xs.iter().find(|x| eq(x, k)).cloned(),
+        V::Obj(o) if matches!(o.kind, ObjKind::Record | ObjKind::Type) => {
+            o.fields.iter().find(|(kk, _)| eq(kk, k)).map(|(_, v)| v.clone())
+        }
+        V::Atom(c) if matches!(&*c.borrow(), V::Map(_) | V::Vector(_) | V::Set(_)) => {
+            get_in(&c.borrow(), k)
+        }
         V::Str(st) => match k {
             V::Int(i) if *i >= 0 => st.chars().nth(*i as usize).map(V::Char),
             _ => None,
@@ -697,6 +760,16 @@ pub fn c_contains_Q(a: &[V]) -> V {
 }
 
 fn map_put(m: &V, k: V, v: V) -> V {
+    if let V::Obj(o) = m {
+        if o.kind == ObjKind::Record {
+            let mut xs = (*o.fields).clone();
+            match xs.iter().position(|(kk, _)| eq(kk, &k)) {
+                Some(i) => xs[i].1 = v,
+                None => xs.push((k, v)),
+            }
+            return with_fields(o, xs);
+        }
+    }
     let mut xs: Vec<(V, V)> = match m {
         V::Map(x) => (**x).clone(),
         V::Nil => Vec::new(),
@@ -745,6 +818,20 @@ pub fn c_dissoc(a: &[V]) -> V {
                 .collect();
             V::Map(Rc::new(ys))
         }
+        // Removing a declared field turns a record into a plain map.
+        V::Obj(o) if o.kind == ObjKind::Record => {
+            let ys: Vec<(V, V)> = o
+                .fields
+                .iter()
+                .filter(|(k, _)| !a[1..].iter().any(|x| eq(k, x)))
+                .cloned()
+                .collect();
+            if a[1..].iter().any(|x| o.basis.iter().any(|b| eq(b, x))) {
+                V::Map(Rc::new(ys))
+            } else {
+                with_fields(o, ys)
+            }
+        }
         other => other.clone(),
     }
 }
@@ -791,6 +878,16 @@ pub fn c_conj(a: &[V]) -> V {
                 map_put(&cur, kv[0].clone(), kv[1].clone())
             }
             V::Nil => listv(vec![x.clone()]),
+            V::Lazy(_) => cons_cell(x.clone(), cur.clone()),
+            V::Obj(o) if o.kind == ObjKind::Record => {
+                let kv = items(x);
+                map_put(&cur, kv[0].clone(), kv[1].clone())
+            }
+            V::Atom(c) => {
+                let new = c_conj(&[c.borrow().clone(), x.clone()]);
+                *c.borrow_mut() = new;
+                cur.clone()
+            }
             _ => fail("conj expects a collection"),
         };
     }
@@ -813,10 +910,16 @@ pub fn c_count(a: &[V]) -> V {
 }
 
 pub fn c_first(a: &[V]) -> V {
+    if is_lazy(&a[0]) {
+        return seq_step(&a[0]).map_or(V::Nil, |(x, _)| x);
+    }
     seq_cow(&a[0]).first().cloned().unwrap_or(V::Nil)
 }
 
 pub fn c_second(a: &[V]) -> V {
+    if is_lazy(&a[0]) {
+        return c_first(&[c_rest(a)]);
+    }
     seq_cow(&a[0]).get(1).cloned().unwrap_or(V::Nil)
 }
 
@@ -825,11 +928,17 @@ pub fn c_last(a: &[V]) -> V {
 }
 
 pub fn c_rest(a: &[V]) -> V {
+    if is_lazy(&a[0]) {
+        return seq_step(&a[0]).map_or(listv(Vec::new()), |(_, r)| r);
+    }
     let xs = seq_cow(&a[0]);
     listv(if xs.is_empty() { Vec::new() } else { xs[1..].to_vec() })
 }
 
 pub fn c_next(a: &[V]) -> V {
+    if is_lazy(&a[0]) {
+        return c_seq(&[c_rest(a)]);
+    }
     let xs = seq_cow(&a[0]);
     if xs.len() <= 1 {
         V::Nil
@@ -840,6 +949,18 @@ pub fn c_next(a: &[V]) -> V {
 
 pub fn c_nth(a: &[V]) -> V {
     let i = to_i64(&a[1]);
+    if is_lazy(&a[0]) {
+        let mut cur = a[0].clone();
+        let mut n = i;
+        while let Some((x, rest)) = seq_step(&cur) {
+            if n == 0 {
+                return x;
+            }
+            n -= 1;
+            cur = rest;
+        }
+        return a.get(2).cloned().unwrap_or_else(|| fail("Index out of bounds"));
+    }
     let xs = seq_cow(&a[0]);
     if i >= 0 && (i as usize) < xs.len() {
         xs[i as usize].clone()
@@ -851,6 +972,12 @@ pub fn c_nth(a: &[V]) -> V {
 }
 
 pub fn c_seq(a: &[V]) -> V {
+    if is_lazy(&a[0]) {
+        return match seq_step(&a[0]) {
+            Some(_) => a[0].clone(),
+            None => V::Nil,
+        };
+    }
     let xs = seq_cow(&a[0]);
     if xs.is_empty() {
         V::Nil
@@ -860,15 +987,15 @@ pub fn c_seq(a: &[V]) -> V {
 }
 
 pub fn c_keys(a: &[V]) -> V {
-    match &a[0] {
-        V::Map(m) if !m.is_empty() => listv(m.iter().map(|(k, _)| k.clone()).collect()),
+    match map_entries(&a[0]) {
+        Some(m) if !m.is_empty() => listv(m.iter().map(|(k, _)| k.clone()).collect()),
         _ => V::Nil,
     }
 }
 
 pub fn c_vals(a: &[V]) -> V {
-    match &a[0] {
-        V::Map(m) if !m.is_empty() => listv(m.iter().map(|(_, v)| v.clone()).collect()),
+    match map_entries(&a[0]) {
+        Some(m) if !m.is_empty() => listv(m.iter().map(|(_, v)| v.clone()).collect()),
         _ => V::Nil,
     }
 }
@@ -917,6 +1044,7 @@ pub fn c_sort_by(a: &[V]) -> V {
 
 pub fn c_range(a: &[V]) -> V {
     let (start, end, step) = match a.len() {
+        0 => return lazy_range(0, 1),
         1 => (0, to_i64(&a[0]), 1),
         2 => (to_i64(&a[0]), to_i64(&a[1]), 1),
         _ => (to_i64(&a[0]), to_i64(&a[1]), to_i64(&a[2])),
@@ -938,6 +1066,9 @@ pub fn c_range(a: &[V]) -> V {
 }
 
 pub fn c_map(a: &[V]) -> V {
+    if any_lazy(&a[1..]) {
+        return lazy_map(a[0].clone(), a[1..].to_vec());
+    }
     if a.len() == 2 {
         return listv(items(&a[1]).iter().map(|x| call(&a[0], &[x.clone()])).collect());
     }
@@ -958,6 +1089,9 @@ pub fn c_mapv(a: &[V]) -> V {
 }
 
 pub fn c_filter(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        return lazy_filter(a[0].clone(), a[1].clone(), false, false);
+    }
     listv(
         items(&a[1])
             .into_iter()
@@ -967,6 +1101,9 @@ pub fn c_filter(a: &[V]) -> V {
 }
 
 pub fn c_remove(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        return lazy_filter(a[0].clone(), a[1].clone(), true, false);
+    }
     listv(
         items(&a[1])
             .into_iter()
@@ -976,29 +1113,35 @@ pub fn c_remove(a: &[V]) -> V {
 }
 
 pub fn c_reduce(a: &[V]) -> V {
-    let (init, xs) = if a.len() == 2 {
-        let xs = items(&a[1]);
-        if xs.is_empty() {
-            return call(&a[0], &[]);
-        }
-        (xs[0].clone(), xs[1..].to_vec())
-    } else {
-        (a[1].clone(), items(&a[2]))
-    };
-    xs.into_iter().fold(init, |acc, x| call(&a[0], &[acc, x]))
+    if a.len() == 2 {
+        return match seq_step(&a[1]) {
+            Some((x, rest)) => reduce_from(&a[0], x, &rest),
+            None => call(&a[0], &[]),
+        };
+    }
+    reduce_from(&a[0], a[1].clone(), &a[2])
 }
 
 pub fn c_take(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        return lazy_take(to_i64(&a[0]), a[1].clone());
+    }
     let n = to_i64(&a[0]).max(0) as usize;
     listv(items(&a[1]).into_iter().take(n).collect())
 }
 
 pub fn c_drop(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        return lazy_drop(to_i64(&a[0]), a[1].clone());
+    }
     let n = to_i64(&a[0]).max(0) as usize;
     listv(items(&a[1]).into_iter().skip(n).collect())
 }
 
 pub fn c_concat(a: &[V]) -> V {
+    if any_lazy(a) {
+        return lazy_concat(a.to_vec(), 0, V::Nil);
+    }
     let mut out = Vec::new();
     for c in a {
         out.extend(items(c));
@@ -1013,6 +1156,17 @@ pub fn c_apply(a: &[V]) -> V {
 }
 
 pub fn c_some(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        let mut cur = a[1].clone();
+        while let Some((x, rest)) = seq_step(&cur) {
+            let r = call(&a[0], &[x]);
+            if truthy(&r) {
+                return r;
+            }
+            cur = rest;
+        }
+        return V::Nil;
+    }
     for x in items(&a[1]) {
         let r = call(&a[0], &[x]);
         if truthy(&r) {
@@ -1023,6 +1177,16 @@ pub fn c_some(a: &[V]) -> V {
 }
 
 pub fn c_every_Q(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        let mut cur = a[1].clone();
+        while let Some((x, rest)) = seq_step(&cur) {
+            if !truthy(&call(&a[0], &[x])) {
+                return V::Bool(false);
+            }
+            cur = rest;
+        }
+        return V::Bool(true);
+    }
     V::Bool(items(&a[1]).into_iter().all(|x| truthy(&call(&a[0], &[x]))))
 }
 
@@ -1060,6 +1224,8 @@ pub fn c_atom(a: &[V]) -> V {
 pub fn c_deref(a: &[V]) -> V {
     match &a[0] {
         V::Atom(c) => c.borrow().clone(),
+        V::Obj(o) if o.kind == ObjKind::Delay => force_delay(o),
+        V::Obj(o) if o.kind == ObjKind::Reduced => obj_field(o, "val"),
         _ => fail("deref expects an atom"),
     }
 }
@@ -1218,6 +1384,12 @@ fn hash_of(v: &V) -> i64 {
                 hash_of(x).hash(&mut h);
             }
         }
+        V::Lazy(_) => {
+            "seq".hash(&mut h);
+            for x in realize(v).iter() {
+                hash_of(x).hash(&mut h);
+            }
+        }
         _ => pr(v, true).hash(&mut h),
     }
     h.finish() as i64
@@ -1248,6 +1420,9 @@ pub fn c_partition_by(a: &[V]) -> V {
 }
 
 pub fn c_keep(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        return lazy_filter(a[0].clone(), a[1].clone(), false, true);
+    }
     listv(
         items(&a[1])
             .into_iter()
@@ -1259,6 +1434,9 @@ pub fn c_keep(a: &[V]) -> V {
 
 
 pub fn c_map_indexed(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        return lazy_map_indexed(a[0].clone(), 0, a[1].clone());
+    }
     listv(
         items(&a[1])
             .into_iter()
@@ -1280,6 +1458,9 @@ pub fn c_keep_indexed(a: &[V]) -> V {
 }
 
 pub fn c_take_while(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        return lazy_take_while(a[0].clone(), a[1].clone());
+    }
     listv(
         items(&a[1])
             .into_iter()
@@ -1289,6 +1470,9 @@ pub fn c_take_while(a: &[V]) -> V {
 }
 
 pub fn c_drop_while(a: &[V]) -> V {
+    if is_lazy(&a[1]) {
+        return lazy_drop_while(a[0].clone(), a[1].clone());
+    }
     listv(
         items(&a[1])
             .into_iter()
@@ -1298,6 +1482,12 @@ pub fn c_drop_while(a: &[V]) -> V {
 }
 
 pub fn c_mapcat(a: &[V]) -> V {
+    if a.len() > 2 {
+        return c_apply(&[fnv(c_concat), c_map(a)]);
+    }
+    if is_lazy(&a[1]) {
+        return lazy_mapcat(a[0].clone(), a[1].clone(), V::Nil);
+    }
     let mut out = Vec::new();
     for x in items(&a[1]) {
         out.extend(items(&call(&a[0], &[x])));
@@ -1364,12 +1554,20 @@ pub fn c_zipmap(a: &[V]) -> V {
 
 pub fn c_partition(a: &[V]) -> V {
     let n = to_i64(&a[0]).max(1) as usize;
-    let xs = items(&a[1]);
-    listv(xs.chunks(n).filter(|c| c.len() == n).map(|c| listv(c.to_vec())).collect())
+    let (step, pad, coll) = match a.len() {
+        2 => (n, None, &a[1]),
+        3 => (to_i64(&a[1]).max(1) as usize, None, &a[2]),
+        _ => (to_i64(&a[1]).max(1) as usize, Some(a[2].clone()), &a[3]),
+    };
+    let out = lazy_partition(n, step, pad, coll.clone());
+    if is_lazy(coll) { out } else { listv(realize(&out)) }
 }
 
 
 pub fn c_distinct(a: &[V]) -> V {
+    if is_lazy(&a[0]) {
+        return lazy_distinct(a[0].clone(), Rc::new(Vec::new()));
+    }
     let mut out: Vec<V> = Vec::new();
     for x in items(&a[0]) {
         if !out.iter().any(|y| eq(y, &x)) {
@@ -1393,24 +1591,66 @@ pub fn c_vswap_B(a: &[V]) -> V {
 }
 
 // Transients are ordinary values in this runtime: conj!/assoc! return new values.
+// Transients are mutable boxes; conj!/assoc!/dissoc! update them in place and
+// also accept plain collections (returning the new value).
 pub fn c_transient(a: &[V]) -> V {
-    a[0].clone()
+    c_atom(a)
 }
 
 pub fn c_persistent_B(a: &[V]) -> V {
-    a[0].clone()
+    match &a[0] {
+        V::Atom(c) => c.borrow().clone(),
+        other => other.clone(),
+    }
+}
+
+fn transient_update(a: &[V], f: fn(&[V]) -> V) -> V {
+    match &a[0] {
+        V::Atom(c) => {
+            let mut args = vec![c.borrow().clone()];
+            args.extend_from_slice(&a[1..]);
+            let new = f(&args);
+            *c.borrow_mut() = new;
+            a[0].clone()
+        }
+        _ => f(a),
+    }
 }
 
 pub fn c_conj_B(a: &[V]) -> V {
-    c_conj(a)
+    transient_update(a, c_conj)
 }
 
 pub fn c_assoc_B(a: &[V]) -> V {
-    c_assoc(a)
+    transient_update(a, c_assoc)
 }
 
 pub fn c_dissoc_B(a: &[V]) -> V {
-    c_dissoc(a)
+    transient_update(a, c_dissoc)
+}
+
+pub fn c_disj_B(a: &[V]) -> V {
+    transient_update(a, c_disj)
+}
+
+pub fn c_pop_B(a: &[V]) -> V {
+    transient_update(a, c_pop)
+}
+
+pub fn c_pop(a: &[V]) -> V {
+    match &a[0] {
+        V::Vector(xs) if !xs.is_empty() => vecv(xs[..xs.len() - 1].to_vec()),
+        V::List(xs) if !xs.is_empty() => listv(xs[1..].to_vec()),
+        _ => fail("Can't pop empty collection"),
+    }
+}
+
+pub fn c_peek(a: &[V]) -> V {
+    match &a[0] {
+        V::Vector(xs) => xs.last().cloned().unwrap_or(V::Nil),
+        V::List(xs) => xs.first().cloned().unwrap_or(V::Nil),
+        _ => V::Nil,
+    }
 }
 
 
@@ -1426,6 +1666,9 @@ fn flatten_into(x: &V, out: &mut Vec<V>) {
 }
 
 pub fn c_flatten(a: &[V]) -> V {
+    if is_lazy(&a[0]) || items(&a[0]).iter().any(is_lazy) {
+        return lazy_flatten(vec![a[0].clone()]);
+    }
     let mut out = Vec::new();
     for x in items(&a[0]) {
         flatten_into(&x, &mut out);
@@ -2153,6 +2396,9 @@ fn cljd_write_value(
                 cljd_write_value(bytes, atoms, key) && cljd_write_value(bytes, atoms, value)
             });
         }
+        // Lazy seqs may be infinite and objects may hold code, so both are
+        // rebuilt from their definitions like functions.
+        V::Lazy(_) | V::Obj(_) => return false,
         V::Atom(atom) => {
             let ptr = Rc::as_ptr(atom);
             if let Some(index) = atoms.get(&ptr) {
@@ -2219,4 +2465,1986 @@ fn cljd_read_value(bytes: &mut &[u8], atoms: &mut Vec<Rc<RefCell<V>>>) -> Option
         }
         _ => return None,
     })
+}
+
+// ---- lazy sequences -------------------------------------------------------
+// Functions that take sequences stay eager for vectors, lists, maps and sets,
+// and become lazy when one of their sequence arguments is a lazy seq.
+
+fn lazy_step(f: impl FnOnce() -> Option<(V, V)> + 'static) -> V {
+    V::Lazy(Rc::new(LazySeq { state: RefCell::new(LazyState::Pending(Box::new(f))) }))
+}
+
+fn cons_cell(first: V, rest: V) -> V {
+    V::Lazy(Rc::new(LazySeq { state: RefCell::new(LazyState::Done(Some((first, rest)))) }))
+}
+
+fn force(l: &LazySeq) -> Option<(V, V)> {
+    let pending = {
+        let mut st = l.state.borrow_mut();
+        match &*st {
+            LazyState::Done(r) => return r.clone(),
+            LazyState::Pending(_) => std::mem::replace(&mut *st, LazyState::Done(None)),
+        }
+    };
+    let LazyState::Pending(f) = pending else { unreachable!() };
+    let r = f();
+    *l.state.borrow_mut() = LazyState::Done(r.clone());
+    r
+}
+
+fn slice_seq(xs: Rc<Vec<V>>, i: usize) -> V {
+    if i >= xs.len() {
+        return V::Nil;
+    }
+    lazy_step(move || slice_step(&xs, i))
+}
+
+fn slice_step(xs: &Rc<Vec<V>>, i: usize) -> Option<(V, V)> {
+    xs.get(i).map(|x| (x.clone(), slice_seq(xs.clone(), i + 1)))
+}
+
+// One step of any seqable value: None when empty, else (first, rest).
+pub fn seq_step(v: &V) -> Option<(V, V)> {
+    match v {
+        V::Nil => None,
+        V::Lazy(l) => force(l),
+        V::Vector(x) | V::List(x) | V::Set(x) => slice_step(x, 0),
+        other => slice_step(&Rc::new(items(other)), 0),
+    }
+}
+
+fn is_lazy(v: &V) -> bool {
+    matches!(v, V::Lazy(_))
+}
+
+fn any_lazy(xs: &[V]) -> bool {
+    xs.iter().any(is_lazy)
+}
+
+fn realize(v: &V) -> Vec<V> {
+    let mut out = Vec::new();
+    let mut cur = v.clone();
+    while let Some((x, rest)) = seq_step(&cur) {
+        out.push(x);
+        cur = rest;
+    }
+    out
+}
+
+pub fn c_rt_lazy_seq(a: &[V]) -> V {
+    let f = a[0].clone();
+    lazy_step(move || seq_step(&call(&f, &[])))
+}
+
+fn lazy_take(n: i64, coll: V) -> V {
+    lazy_step(move || {
+        if n <= 0 {
+            return None;
+        }
+        seq_step(&coll).map(|(x, rest)| (x, lazy_take(n - 1, rest)))
+    })
+}
+
+fn lazy_drop(n: i64, coll: V) -> V {
+    lazy_step(move || {
+        let mut cur = coll;
+        for _ in 0..n.max(0) {
+            match seq_step(&cur) {
+                Some((_, rest)) => cur = rest,
+                None => return None,
+            }
+        }
+        seq_step(&cur)
+    })
+}
+
+fn lazy_take_while(f: V, coll: V) -> V {
+    lazy_step(move || match seq_step(&coll) {
+        Some((x, rest)) if truthy(&call(&f, &[x.clone()])) => Some((x, lazy_take_while(f, rest))),
+        _ => None,
+    })
+}
+
+fn lazy_drop_while(f: V, coll: V) -> V {
+    lazy_step(move || {
+        let mut cur = coll;
+        loop {
+            match seq_step(&cur) {
+                Some((x, rest)) if truthy(&call(&f, &[x.clone()])) => cur = rest,
+                Some(step) => return Some(step),
+                None => return None,
+            }
+        }
+    })
+}
+
+fn lazy_map(f: V, colls: Vec<V>) -> V {
+    lazy_step(move || {
+        let mut firsts = Vec::new();
+        let mut rests = Vec::new();
+        for c in &colls {
+            let (x, rest) = seq_step(c)?;
+            firsts.push(x);
+            rests.push(rest);
+        }
+        Some((call(&f, &firsts), lazy_map(f, rests)))
+    })
+}
+
+fn lazy_map_indexed(f: V, i: i64, coll: V) -> V {
+    lazy_step(move || {
+        let (x, rest) = seq_step(&coll)?;
+        Some((call(&f, &[V::Int(i), x]), lazy_map_indexed(f, i + 1, rest)))
+    })
+}
+
+// Keeps x when (f x) is truthy (keep_result=false) or keeps the non-nil
+// result of (f x) (keep_result=true); `negate` flips the test for `remove`.
+fn lazy_filter(f: V, coll: V, negate: bool, keep_result: bool) -> V {
+    lazy_step(move || {
+        let mut cur = coll;
+        loop {
+            let (x, rest) = seq_step(&cur)?;
+            let r = call(&f, &[x.clone()]);
+            if keep_result {
+                if !matches!(r, V::Nil) {
+                    return Some((r, lazy_filter(f, rest, negate, keep_result)));
+                }
+            } else if truthy(&r) != negate {
+                return Some((x, lazy_filter(f, rest, negate, keep_result)));
+            }
+            cur = rest;
+        }
+    })
+}
+
+fn lazy_concat(colls: Vec<V>, i: usize, cur: V) -> V {
+    lazy_step(move || {
+        let mut i = i;
+        let mut cur = cur;
+        loop {
+            if let Some((x, rest)) = seq_step(&cur) {
+                return Some((x, lazy_concat(colls, i, rest)));
+            }
+            if i >= colls.len() {
+                return None;
+            }
+            cur = colls[i].clone();
+            i += 1;
+        }
+    })
+}
+
+fn lazy_mapcat(f: V, coll: V, cur: V) -> V {
+    lazy_step(move || {
+        let mut coll = coll;
+        let mut cur = cur;
+        loop {
+            if let Some((x, rest)) = seq_step(&cur) {
+                return Some((x, lazy_mapcat(f, coll, rest)));
+            }
+            let (x, more) = seq_step(&coll)?;
+            cur = call(&f, &[x]);
+            coll = more;
+        }
+    })
+}
+
+fn lazy_distinct(coll: V, seen: Rc<Vec<V>>) -> V {
+    lazy_step(move || {
+        let mut cur = coll;
+        loop {
+            let (x, rest) = seq_step(&cur)?;
+            if !seen.iter().any(|y| eq(y, &x)) {
+                let mut more = (*seen).clone();
+                more.push(x.clone());
+                return Some((x, lazy_distinct(rest, Rc::new(more))));
+            }
+            cur = rest;
+        }
+    })
+}
+
+fn lazy_partition(n: usize, step: usize, pad: Option<V>, coll: V) -> V {
+    lazy_step(move || {
+        let mut chunk = Vec::new();
+        let mut cur = coll.clone();
+        while chunk.len() < n {
+            match seq_step(&cur) {
+                Some((x, rest)) => {
+                    chunk.push(x);
+                    cur = rest;
+                }
+                None => break,
+            }
+        }
+        if chunk.is_empty() {
+            return None;
+        }
+        if chunk.len() < n {
+            let pad = pad.as_ref()?;
+            chunk.extend(realize(pad).into_iter().take(n - chunk.len()));
+            return Some((listv(chunk), V::Nil));
+        }
+        let next = lazy_drop(step as i64, coll);
+        Some((listv(chunk), lazy_partition(n, step, pad, next)))
+    })
+}
+
+fn lazy_flatten(stack: Vec<V>) -> V {
+    lazy_step(move || {
+        let mut stack = stack;
+        while let Some(top) = stack.pop() {
+            if let Some((x, rest)) = seq_step(&top) {
+                stack.push(rest);
+                if matches!(x, V::Vector(_) | V::List(_) | V::Lazy(_)) {
+                    stack.push(x);
+                } else {
+                    return Some((x, lazy_flatten(stack)));
+                }
+            }
+        }
+        None
+    })
+}
+
+fn lazy_iterate(f: V, x: V) -> V {
+    let x2 = x.clone();
+    cons_cell(x, lazy_step(move || {
+        let next = call(&f, &[x2]);
+        seq_step(&lazy_iterate(f, next))
+    }))
+}
+
+fn lazy_repeatedly(f: V) -> V {
+    lazy_step(move || Some((call(&f, &[]), lazy_repeatedly(f))))
+}
+
+fn lazy_repeat(x: V) -> V {
+    lazy_step(move || Some((x.clone(), lazy_repeat(x))))
+}
+
+fn lazy_range(start: i64, step: i64) -> V {
+    lazy_step(move || Some((V::Int(start), lazy_range(start + step, step))))
+}
+
+fn lazy_cycle(coll: V, cur: V) -> V {
+    lazy_step(move || match seq_step(&cur) {
+        Some((x, rest)) => Some((x, lazy_cycle(coll, rest))),
+        None => {
+            let (x, rest) = seq_step(&coll)?;
+            Some((x, lazy_cycle(coll, rest)))
+        }
+    })
+}
+
+pub fn c_iterate(a: &[V]) -> V {
+    lazy_iterate(a[0].clone(), a[1].clone())
+}
+
+pub fn c_repeatedly(a: &[V]) -> V {
+    if a.len() == 1 {
+        return lazy_repeatedly(a[0].clone());
+    }
+    listv((0..to_i64(&a[0]).max(0)).map(|_| call(&a[1], &[])).collect())
+}
+
+pub fn c_repeat(a: &[V]) -> V {
+    if a.len() == 1 {
+        return lazy_repeat(a[0].clone());
+    }
+    listv((0..to_i64(&a[0]).max(0)).map(|_| a[1].clone()).collect())
+}
+
+pub fn c_cycle(a: &[V]) -> V {
+    lazy_cycle(a[0].clone(), V::Nil)
+}
+
+pub fn c_realized_Q(a: &[V]) -> V {
+    match &a[0] {
+        V::Lazy(l) => V::Bool(matches!(&*l.state.borrow(), LazyState::Done(_))),
+        V::Obj(o) if o.kind == ObjKind::Delay => match obj_field(o, "state") {
+            V::Atom(c) => V::Bool(matches!(&*c.borrow(), V::Vector(xs) if truthy(&xs[0]))),
+            _ => V::Bool(false),
+        },
+        _ => V::Bool(true),
+    }
+}
+
+pub fn c_doall(a: &[V]) -> V {
+    let v = a.last().cloned().unwrap_or(V::Nil);
+    realize(&v);
+    v
+}
+
+pub fn c_dorun(a: &[V]) -> V {
+    c_doall(a);
+    V::Nil
+}
+
+// ---- objects: records, types, reify, exceptions ---------------------------
+
+fn obj(kind: ObjKind, class: &str, fields: Vec<(V, V)>, basis: Vec<V>, methods: Vec<(Rc<str>, V)>) -> V {
+    V::Obj(Rc::new(Obj {
+        kind,
+        class: Rc::from(class),
+        fields: Rc::new(fields),
+        basis: Rc::new(basis),
+        methods: Rc::new(methods),
+    }))
+}
+
+fn obj_field(o: &Obj, name: &str) -> V {
+    o.fields
+        .iter()
+        .find(|(k, _)| matches!(k, V::Kw(n) if &**n == name))
+        .map(|(_, v)| v.clone())
+        .unwrap_or(V::Nil)
+}
+
+fn is_record(v: &V) -> bool {
+    matches!(v, V::Obj(o) if o.kind == ObjKind::Record)
+}
+
+// Map entries of a map or a record.
+fn map_entries(v: &V) -> Option<&Rc<Vec<(V, V)>>> {
+    match v {
+        V::Map(m) => Some(m),
+        V::Obj(o) if o.kind == ObjKind::Record => Some(&o.fields),
+        _ => None,
+    }
+}
+
+fn with_fields(o: &Obj, fields: Vec<(V, V)>) -> V {
+    V::Obj(Rc::new(Obj {
+        kind: o.kind,
+        class: o.class.clone(),
+        fields: Rc::new(fields),
+        basis: o.basis.clone(),
+        methods: o.methods.clone(),
+    }))
+}
+
+fn pr_obj(o: &Obj, readably: bool) -> String {
+    match o.kind {
+        ObjKind::Record => {
+            let parts: Vec<String> = o
+                .fields
+                .iter()
+                .map(|(k, v)| format!("{} {}", pr(k, true), pr(v, true)))
+                .collect();
+            format!("#{}{{{}}}", o.class, parts.join(", "))
+        }
+        ObjKind::Exception => {
+            let msg = obj_field(o, "message");
+            if matches!(msg, V::Nil) {
+                o.class.to_string()
+            } else {
+                format!("{}: {}", o.class, disp(&msg))
+            }
+        }
+        ObjKind::Reduced => format!("#reduced[{}]", pr(&obj_field(o, "val"), readably)),
+        _ => format!("#object[{}]", o.class),
+    }
+}
+
+// (rt-record "ns.Rect" [:w :h] [w h]) and (rt-record "ns.Rect" [:w :h] m)
+pub fn c_rt_record(a: &[V]) -> V {
+    let class = disp(&a[0]);
+    let basis = items(&a[1]);
+    let mut fields: Vec<(V, V)> = Vec::new();
+    match &a[2] {
+        V::Vector(vals) => {
+            for (k, v) in basis.iter().zip(vals.iter()) {
+                fields.push((k.clone(), v.clone()));
+            }
+        }
+        m => {
+            let entries = map_entries(m).map(|e| (**e).clone()).unwrap_or_default();
+            for k in &basis {
+                let v = entries.iter().find(|(kk, _)| eq(kk, k)).map(|(_, v)| v.clone());
+                fields.push((k.clone(), v.unwrap_or(V::Nil)));
+            }
+            for (k, v) in entries {
+                if !basis.iter().any(|b| eq(b, &k)) {
+                    fields.push((k, v));
+                }
+            }
+        }
+    }
+    obj(ObjKind::Record, &class, fields, basis, Vec::new())
+}
+
+// (rt-deftype "ns.Pt" [:x :y] [x y])
+pub fn c_rt_deftype(a: &[V]) -> V {
+    let basis = items(&a[1]);
+    let fields = basis.iter().cloned().zip(items(&a[2])).collect();
+    obj(ObjKind::Type, &disp(&a[0]), fields, basis, Vec::new())
+}
+
+// (rt-reify ["area" f "scale" g])
+pub fn c_rt_reify(a: &[V]) -> V {
+    let xs = items(&a[0]);
+    let methods = xs.chunks(2).map(|c| (Rc::from(disp(&c[0]).as_str()), c[1].clone())).collect();
+    obj(ObjKind::Reify, "reify", Vec::new(), Vec::new(), methods)
+}
+
+pub fn c_record_Q(a: &[V]) -> V {
+    V::Bool(is_record(&a[0]))
+}
+
+pub fn c_instance_Q(a: &[V]) -> V {
+    let class = disp(&a[0]);
+    V::Bool(type_keys(&a[1]).iter().any(|k| *k == class))
+}
+
+// ---- protocols ------------------------------------------------------------
+
+thread_local! {
+    // (method name, type key) -> implementation
+    static IMPLS: RefCell<std::collections::HashMap<(String, String), V>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+// Names a value answers to when dispatching protocol methods, most specific first.
+fn type_keys(v: &V) -> Vec<String> {
+    let names: Vec<&str> = match v {
+        V::Nil => return vec!["nil".into(), "Null".into()],
+        V::Bool(_) => vec!["bool", "Boolean"],
+        V::Int(_) => vec!["int", "Integer", "Long", "num", "Number"],
+        V::Float(_) => vec!["double", "Double", "num", "Number"],
+        V::Char(_) => vec!["Character", "char"],
+        V::Str(_) => vec!["String", "string"],
+        V::Kw(_) => vec!["Keyword"],
+        V::Sym(_) => vec!["Symbol"],
+        V::Vector(_) => vec!["PersistentVector", "IPersistentVector", "Vector", "List", "Sequential"],
+        V::List(_) => vec!["PersistentList", "IPersistentList", "ISeq", "Sequential"],
+        V::Lazy(_) => vec!["LazySeq", "ISeq", "Sequential"],
+        V::Map(_) => vec!["PersistentHashMap", "IPersistentMap", "Map"],
+        V::Set(_) => vec!["PersistentHashSet", "IPersistentSet", "Set"],
+        V::Fn(_) => vec!["Fn", "IFn", "Function"],
+        V::Atom(_) => vec!["Atom"],
+        V::Obj(o) => {
+            let short = o.class.rsplit('.').next().unwrap_or(&o.class).to_string();
+            let mut out = vec![o.class.to_string()];
+            if short != *o.class {
+                out.push(short);
+            }
+            if o.kind == ObjKind::Record {
+                out.push("IPersistentMap".into());
+            }
+            if o.kind == ObjKind::Exception {
+                out.push("Exception".into());
+            }
+            out.push("Object".into());
+            out.push("default".into());
+            return out;
+        }
+    };
+    let mut out: Vec<String> = names.into_iter().map(String::from).collect();
+    out.push("Object".into());
+    out.push("default".into());
+    out
+}
+
+fn find_impl(method: &str, v: &V) -> Option<V> {
+    if let V::Obj(o) = v {
+        if let Some((_, f)) = o.methods.iter().find(|(n, _)| &**n == method) {
+            return Some(f.clone());
+        }
+    }
+    IMPLS.with(|t| {
+        let t = t.borrow();
+        type_keys(v)
+            .into_iter()
+            .find_map(|k| t.get(&(method.to_string(), k)).cloned())
+    })
+}
+
+// (rt-protocol "Shape" ["area" "scale"])
+pub fn c_rt_protocol(a: &[V]) -> V {
+    obj(
+        ObjKind::Protocol,
+        &disp(&a[0]),
+        vec![(kw("methods"), a[1].clone())],
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+// (rt-extend! "String" "area" f)
+pub fn c_rt_extend_B(a: &[V]) -> V {
+    IMPLS.with(|t| t.borrow_mut().insert((disp(&a[1]), disp(&a[0])), a[2].clone()));
+    V::Nil
+}
+
+// (rt-dispatch "Shape" "area" args)
+pub fn c_rt_dispatch(a: &[V]) -> V {
+    let method = disp(&a[1]);
+    let args = items(&a[2]);
+    let target = args.first().cloned().unwrap_or(V::Nil);
+    match find_impl(&method, &target) {
+        Some(f) => call(&f, &args),
+        None => fail(&format!(
+            "No implementation of method: {} of protocol: {} found for: {}",
+            method,
+            disp(&a[0]),
+            type_keys(&target)[0]
+        )),
+    }
+}
+
+pub fn c_satisfies_Q(a: &[V]) -> V {
+    let V::Obj(p) = &a[0] else { return V::Bool(false) };
+    let methods = items(&obj_field(p, "methods"));
+    V::Bool(methods.iter().any(|m| find_impl(&disp(m), &a[1]).is_some()))
+}
+
+pub fn c_extends_Q(a: &[V]) -> V {
+    c_satisfies_Q(a)
+}
+
+// ---- multimethods and hierarchies -----------------------------------------
+
+thread_local! {
+    static MULTI: RefCell<std::collections::HashMap<String, Vec<(V, V)>>> =
+        RefCell::new(std::collections::HashMap::new());
+    static HIERARCHY: RefCell<Vec<(V, V)>> = RefCell::new(Vec::new());
+}
+
+fn isa(child: &V, parent: &V) -> bool {
+    if eq(child, parent) {
+        return true;
+    }
+    if let (V::Vector(xs), V::Vector(ys)) = (child, parent) {
+        return xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| isa(x, y));
+    }
+    let parents: Vec<V> = HIERARCHY.with(|h| {
+        h.borrow().iter().filter(|(c, _)| eq(c, child)).map(|(_, p)| p.clone()).collect()
+    });
+    parents.iter().any(|p| isa(p, parent))
+}
+
+pub fn c_derive(a: &[V]) -> V {
+    HIERARCHY.with(|h| h.borrow_mut().push((a[0].clone(), a[1].clone())));
+    V::Nil
+}
+
+pub fn c_isa_Q(a: &[V]) -> V {
+    V::Bool(isa(&a[0], &a[1]))
+}
+
+pub fn c_parents(a: &[V]) -> V {
+    let ps: Vec<V> = HIERARCHY.with(|h| {
+        h.borrow().iter().filter(|(c, _)| eq(c, &a[0])).map(|(_, p)| p.clone()).collect()
+    });
+    if ps.is_empty() { V::Nil } else { setv(ps) }
+}
+
+pub fn c_ancestors(a: &[V]) -> V {
+    let mut out: Vec<V> = Vec::new();
+    let mut todo = vec![a[0].clone()];
+    while let Some(x) = todo.pop() {
+        for p in items(&c_parents(&[x])) {
+            if !out.iter().any(|y| eq(y, &p)) {
+                out.push(p.clone());
+                todo.push(p);
+            }
+        }
+    }
+    if out.is_empty() { V::Nil } else { setv(out) }
+}
+
+// (rt-multi "ns/name" dispatch-fn default-value)
+pub fn c_rt_multi(a: &[V]) -> V {
+    let name = disp(&a[0]);
+    let dispatch = a[1].clone();
+    let default = a.get(2).cloned().unwrap_or_else(|| kw("default"));
+    MULTI.with(|m| {
+        m.borrow_mut().entry(name.clone()).or_default();
+    });
+    fnv(move |args: &[V]| {
+        let dv = call(&dispatch, args);
+        let methods = MULTI.with(|m| m.borrow().get(&name).cloned().unwrap_or_default());
+        let found = methods
+            .iter()
+            .find(|(k, _)| eq(k, &dv))
+            .or_else(|| methods.iter().find(|(k, _)| isa(&dv, k)))
+            .or_else(|| methods.iter().find(|(k, _)| eq(k, &default)));
+        match found {
+            Some((_, f)) => call(f, args),
+            None => fail(&format!(
+                "No method in multimethod '{}' for dispatch value: {}",
+                name,
+                pr(&dv, true)
+            )),
+        }
+    })
+}
+
+// (rt-defmethod! "ns/name" dispatch-value f)
+pub fn c_rt_defmethod_B(a: &[V]) -> V {
+    let name = disp(&a[0]);
+    MULTI.with(|m| {
+        let mut m = m.borrow_mut();
+        let methods = m.entry(name).or_default();
+        match methods.iter().position(|(k, _)| eq(k, &a[1])) {
+            Some(i) => methods[i].1 = a[2].clone(),
+            None => methods.push((a[1].clone(), a[2].clone())),
+        }
+    });
+    V::Nil
+}
+
+// ---- exceptions -------------------------------------------------------------
+
+fn exception(class: &str, message: V, data: V, cause: V) -> V {
+    obj(
+        ObjKind::Exception,
+        class,
+        vec![(kw("message"), message), (kw("data"), data), (kw("cause"), cause)],
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+pub fn c_ex_info(a: &[V]) -> V {
+    exception(
+        "ExceptionInfo",
+        a[0].clone(),
+        a.get(1).cloned().unwrap_or(V::Nil),
+        a.get(2).cloned().unwrap_or(V::Nil),
+    )
+}
+
+pub fn c_ex_message(a: &[V]) -> V {
+    match &a[0] {
+        V::Obj(o) if o.kind == ObjKind::Exception => obj_field(o, "message"),
+        V::Str(_) => a[0].clone(),
+        _ => V::Nil,
+    }
+}
+
+pub fn c_ex_data(a: &[V]) -> V {
+    match &a[0] {
+        V::Obj(o) if o.kind == ObjKind::Exception => obj_field(o, "data"),
+        _ => V::Nil,
+    }
+}
+
+pub fn c_ex_cause(a: &[V]) -> V {
+    match &a[0] {
+        V::Obj(o) if o.kind == ObjKind::Exception => obj_field(o, "cause"),
+        _ => V::Nil,
+    }
+}
+
+// Exception classes that catch every thrown value.
+const CATCH_ALL: &[&str] = &[
+    ":default", "default", "Object", "Throwable", "Exception", "Error", "dynamic",
+    "js/Error", "RuntimeException",
+];
+
+// (rt-catches? ex "Type")
+pub fn c_rt_catches_Q(a: &[V]) -> V {
+    let class = disp(&a[1]);
+    if CATCH_ALL.contains(&class.as_str()) {
+        return V::Bool(true);
+    }
+    V::Bool(match &a[0] {
+        V::Obj(o) if o.kind == ObjKind::Exception => {
+            *o.class == *class || o.class.rsplit('.').next() == Some(class.as_str())
+        }
+        V::Obj(_) => type_keys(&a[0]).contains(&class),
+        // Runtime errors are thrown as strings; any exception type catches them.
+        _ => class != "ExceptionInfo",
+    })
+}
+
+// ---- interop ------------------------------------------------------------------
+
+// (rt-new "Exception" args...) for `(Exception. ...)` and `(new Exception ...)`.
+pub fn c_rt_new(a: &[V]) -> V {
+    let class = disp(&a[0]);
+    let args = &a[1..];
+    match class.as_str() {
+        "Uri" => {
+            let opts = mapv(args.to_vec());
+            let get = |k: &str| disp(&c_get(&[opts.clone(), kw(k)]));
+            let mut out = String::new();
+            let scheme = get("scheme");
+            if !scheme.is_empty() {
+                out.push_str(&scheme);
+                out.push_str("://");
+            }
+            out.push_str(&get("host"));
+            out.push_str(&get("path"));
+            s(&out)
+        }
+        "StringBuffer" | "StringBuilder" => c_atom(&[s(&args.iter().map(disp).collect::<String>())]),
+        "File" => obj(ObjKind::Type, "File", vec![(kw("path"), args[0].clone())], Vec::new(), Vec::new()),
+        _ => exception(
+            &class,
+            args.first().cloned().unwrap_or(V::Nil),
+            V::Nil,
+            args.get(1).cloned().unwrap_or(V::Nil),
+        ),
+    }
+}
+
+// (rt-static-field "Math/PI"), (rt-static-field "io/FileMode.write")
+pub fn c_rt_static_field(a: &[V]) -> V {
+    let name = disp(&a[0]);
+    let member = name.split_once('/').map_or(name.as_str(), |(_, m)| m);
+    match member {
+        "PI" => V::Float(std::f64::consts::PI),
+        "E" => V::Float(std::f64::consts::E),
+        "MAX_VALUE" => V::Int(i64::MAX),
+        "MIN_VALUE" => V::Int(i64::MIN),
+        _ if member.contains('.') => s(member),
+        _ => fail(&format!("interop field '{}' is not supported", name)),
+    }
+}
+
+fn file_path(target: &V) -> String {
+    match target {
+        V::Obj(o) => disp(&obj_field(o, "path")),
+        other => disp(other),
+    }
+}
+
+// dart:io File and RandomAccessFile methods.
+fn file_method(method: &str, target: &V, args: &[V]) -> Option<V> {
+    let V::Obj(o) = target else { return None };
+    let path = file_path(target);
+    let io = |r: std::io::Result<()>| {
+        if let Err(e) = r {
+            fail(&format!("{}: {}", path, e));
+        }
+    };
+    Some(match (&*o.class, method) {
+        ("File", "openSync") => {
+            let opts = mapv(args.to_vec());
+            let mode = disp(&c_get(&[opts, kw("mode")]));
+            if mode.ends_with("write") || mode.ends_with("writeOnly") {
+                io(std::fs::write(&path, ""));
+            }
+            obj(ObjKind::Type, "RandomAccessFile", vec![(kw("path"), s(&path))], Vec::new(), Vec::new())
+        }
+        ("File", "readAsStringSync") => c_slurp(&[s(&path)]),
+        ("File", "writeAsStringSync") => {
+            io(std::fs::write(&path, disp(&args[0])));
+            target.clone()
+        }
+        ("File", "existsSync") => V::Bool(std::path::Path::new(&path).exists()),
+        ("File", "lengthSync") => match std::fs::metadata(&path) {
+            Ok(m) => V::Int(m.len() as i64),
+            Err(e) => fail(&format!("{}: {}", path, e)),
+        },
+        ("File", "deleteSync") => {
+            io(std::fs::remove_file(&path));
+            V::Nil
+        }
+        ("RandomAccessFile", "writeStringSync") => {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)
+                .unwrap_or_else(|e| fail(&format!("{}: {}", path, e)));
+            io(f.write_all(disp(&args[0]).as_bytes()));
+            target.clone()
+        }
+        (_, "close" | "closeSync") => V::Nil,
+        _ => return None,
+    })
+}
+
+// (rt-static "List/generate" args...)
+pub fn c_rt_static(a: &[V]) -> V {
+    let name = disp(&a[0]);
+    let args = &a[1..];
+    match name.as_str() {
+        "List/generate" => vecv((0..to_i64(&args[0])).map(|i| call(&args[1], &[V::Int(i)])).collect()),
+        "List/filled" => vecv((0..to_i64(&args[0])).map(|_| args[1].clone()).collect()),
+        "Math/sqrt" | "math/sqrt" => math_sqrt(args),
+        "Math/pow" => math_pow(args),
+        "Math/abs" => c_abs(args),
+        "Math/floor" => V::Float(num(&args[0]).floor()),
+        "Math/ceil" => V::Float(num(&args[0]).ceil()),
+        "Math/round" => V::Int(num(&args[0]).round() as i64),
+        "Integer/parseInt" | "Long/parseLong" | "int/parse" => c_parse_long(args),
+        "Double/parseDouble" | "double/parse" => c_parse_double(args),
+        "String/valueOf" => s(&disp(&args[0])),
+        "System/currentTimeMillis" => V::Int(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0),
+        ),
+        _ => fail(&format!("interop '{}' is not supported", name)),
+    }
+}
+
+// (rt-invoke "method" target args...) for `(.method target args...)`.
+pub fn c_rt_invoke(a: &[V]) -> V {
+    let method = disp(&a[0]);
+    let target = &a[1];
+    let args = &a[2..];
+    if let Some(field) = method.strip_prefix('-') {
+        return c_get(&[target.clone(), kw(field)]);
+    }
+    if let Some(r) = file_method(&method, target, args) {
+        return r;
+    }
+    if method == "close" || method == "closeSync" {
+        return V::Nil;
+    }
+    if let V::Obj(o) = target {
+        if let Some((_, f)) = o.methods.iter().find(|(n, _)| **n == *method) {
+            let mut all = vec![target.clone()];
+            all.extend_from_slice(args);
+            return call(f, &all);
+        }
+        if let Some(f) = find_impl(&method, target) {
+            let mut all = vec![target.clone()];
+            all.extend_from_slice(args);
+            return call(&f, &all);
+        }
+        if args.is_empty() && o.fields.iter().any(|(k, _)| matches!(k, V::Kw(n) if **n == *method)) {
+            return obj_field(o, &method);
+        }
+        if method == "toString" {
+            return s(&disp(target));
+        }
+        if method == "getMessage" {
+            return c_ex_message(&[target.clone()]);
+        }
+    }
+    let arg = |i: usize| args.get(i).cloned().unwrap_or(V::Nil);
+    match (method.as_str(), target) {
+        ("toString", V::Atom(c)) => s(&disp(&c.borrow())),
+        ("toString", _) => s(&disp(target)),
+        ("trim", V::Str(_)) => str_trim(&[target.clone()]),
+        ("toUpperCase", V::Str(_)) => str_upper_case(&[target.clone()]),
+        ("toLowerCase", V::Str(_)) => str_lower_case(&[target.clone()]),
+        ("length", V::Str(st)) => V::Int(st.chars().count() as i64),
+        ("isEmpty", _) => c_empty_Q(&[target.clone()]),
+        ("isNotEmpty", _) => V::Bool(!truthy(&c_empty_Q(&[target.clone()]))),
+        ("contains" | "includes", V::Str(_)) => str_includes_Q(&[target.clone(), arg(0)]),
+        ("startsWith", V::Str(_)) => str_starts_with_Q(&[target.clone(), arg(0)]),
+        ("endsWith", V::Str(_)) => str_ends_with_Q(&[target.clone(), arg(0)]),
+        ("split", V::Str(_)) => vecv(items(&str_split(&[target.clone(), arg(0)]))),
+        ("substring", V::Str(_)) => c_subs(&[target.clone(), arg(0)]
+            .into_iter()
+            .chain(args.get(1).cloned())
+            .collect::<Vec<_>>()),
+        ("indexOf", V::Str(st)) => {
+            let needle = disp(&arg(0));
+            match st.find(needle.as_str()) {
+                Some(i) => V::Int(st[..i].chars().count() as i64),
+                None => V::Int(-1),
+            }
+        }
+        ("replaceAll", V::Str(_)) => str_replace(&[target.clone(), arg(0), arg(1)]),
+        ("length", _) => c_count(&[target.clone()]),
+        ("map", _) => listv(items(target).into_iter().map(|x| call(&arg(0), &[x])).collect()),
+        ("where" | "filter", _) => c_filter(&[arg(0), target.clone()]),
+        ("forEach", _) => {
+            for x in items(target) {
+                call(&arg(0), &[x]);
+            }
+            V::Nil
+        }
+        ("toList", _) => vecv(items(target)),
+        ("toSet", _) => setv(items(target)),
+        ("join", _) => str_join(&[if args.is_empty() { s("") } else { arg(0) }, target.clone()]),
+        ("contains", _) => V::Bool(items(target).iter().any(|x| eq(x, &arg(0)))),
+        ("first", _) => c_first(&[target.clone()]),
+        ("last", _) => c_last(&[target.clone()]),
+        ("reversed", _) => c_reverse(&[target.clone()]),
+        ("add" | "append", V::Atom(c)) => {
+            let old = c.borrow().clone();
+            let new = match &old {
+                V::Str(st) => s(&format!("{}{}", st, disp(&arg(0)))),
+                other => c_conj(&[other.clone(), arg(0)]),
+            };
+            *c.borrow_mut() = new;
+            target.clone()
+        }
+        ("write", V::Atom(_)) => c_rt_invoke(&[s("add"), target.clone(), arg(0)]),
+        ("abs", _) => c_abs(&[target.clone()]),
+        ("floor", _) => V::Int(num(target).floor() as i64),
+        ("ceil", _) => V::Int(num(target).ceil() as i64),
+        ("round", _) => V::Int(num(target).round() as i64),
+        ("toInt", _) => V::Int(to_i64(target)),
+        ("toDouble", _) => V::Float(num(target)),
+        _ => fail(&format!("interop method '.{}' is not supported", method)),
+    }
+}
+
+// ---- reduced, delays and other reference types ---------------------------
+
+pub fn c_reduced(a: &[V]) -> V {
+    obj(ObjKind::Reduced, "Reduced", vec![(kw("val"), a[0].clone())], Vec::new(), Vec::new())
+}
+
+pub fn c_reduced_Q(a: &[V]) -> V {
+    V::Bool(matches!(&a[0], V::Obj(o) if o.kind == ObjKind::Reduced))
+}
+
+pub fn c_unreduced(a: &[V]) -> V {
+    match &a[0] {
+        V::Obj(o) if o.kind == ObjKind::Reduced => obj_field(o, "val"),
+        other => other.clone(),
+    }
+}
+
+pub fn c_ensure_reduced(a: &[V]) -> V {
+    if truthy(&c_reduced_Q(a)) { a[0].clone() } else { c_reduced(a) }
+}
+
+fn reduce_from(f: &V, init: V, coll: &V) -> V {
+    let mut acc = init;
+    let mut cur = coll.clone();
+    if !is_lazy(coll) {
+        for x in items(coll) {
+            acc = call(f, &[acc, x]);
+            if let V::Obj(o) = &acc {
+                if o.kind == ObjKind::Reduced {
+                    return obj_field(o, "val");
+                }
+            }
+        }
+        return acc;
+    }
+    while let Some((x, rest)) = seq_step(&cur) {
+        acc = call(f, &[acc, x]);
+        if let V::Obj(o) = &acc {
+            if o.kind == ObjKind::Reduced {
+                return obj_field(o, "val");
+            }
+        }
+        cur = rest;
+    }
+    acc
+}
+
+// (rt-delay f)
+pub fn c_rt_delay(a: &[V]) -> V {
+    let state = c_atom(&[vecv(vec![V::Bool(false), a[0].clone()])]);
+    obj(ObjKind::Delay, "Delay", vec![(kw("state"), state)], Vec::new(), Vec::new())
+}
+
+fn force_delay(o: &Obj) -> V {
+    let V::Atom(c) = obj_field(o, "state") else { return V::Nil };
+    let st = items(&c.borrow());
+    if truthy(&st[0]) {
+        return st[1].clone();
+    }
+    let v = call(&st[1], &[]);
+    *c.borrow_mut() = vecv(vec![V::Bool(true), v.clone()]);
+    v
+}
+
+pub fn c_force(a: &[V]) -> V {
+    match &a[0] {
+        V::Obj(o) if o.kind == ObjKind::Delay => force_delay(o),
+        other => other.clone(),
+    }
+}
+
+pub fn c_delay_Q(a: &[V]) -> V {
+    V::Bool(matches!(&a[0], V::Obj(o) if o.kind == ObjKind::Delay))
+}
+
+// Refs, agents, promises and futures run synchronously on one thread.
+pub fn c_ref(a: &[V]) -> V {
+    c_atom(a)
+}
+
+pub fn c_alter(a: &[V]) -> V {
+    c_swap_B(a)
+}
+
+pub fn c_commute(a: &[V]) -> V {
+    c_swap_B(a)
+}
+
+pub fn c_ref_set(a: &[V]) -> V {
+    c_reset_B(a)
+}
+
+pub fn c_agent(a: &[V]) -> V {
+    c_atom(a)
+}
+
+pub fn c_send(a: &[V]) -> V {
+    c_swap_B(a);
+    a[0].clone()
+}
+
+pub fn c_send_off(a: &[V]) -> V {
+    c_send(a)
+}
+
+pub fn c_agent_await(a: &[V]) -> V {
+    c_deref(a)
+}
+
+pub fn c_await(a: &[V]) -> V {
+    a.first().cloned().unwrap_or(V::Nil)
+}
+
+pub fn c_promise(_a: &[V]) -> V {
+    c_atom(&[V::Nil])
+}
+
+pub fn c_deliver(a: &[V]) -> V {
+    c_reset_B(a);
+    a[0].clone()
+}
+
+pub fn c_rt_future(a: &[V]) -> V {
+    c_atom(&[call(&a[0], &[])])
+}
+
+// ---- more core functions ------------------------------------------------------
+
+pub fn c_trampoline(a: &[V]) -> V {
+    let mut r = call(&a[0], &a[1..]);
+    while let V::Fn(_) = r {
+        r = call(&r, &[]);
+    }
+    r
+}
+
+pub fn c_some_fn(a: &[V]) -> V {
+    let fs = a.to_vec();
+    fnv(move |xs: &[V]| {
+        let mut last = V::Nil;
+        for x in xs {
+            for f in &fs {
+                last = call(f, &[x.clone()]);
+                if truthy(&last) {
+                    return last;
+                }
+            }
+        }
+        last
+    })
+}
+
+pub fn c_every_pred(a: &[V]) -> V {
+    let fs = a.to_vec();
+    fnv(move |xs: &[V]| V::Bool(xs.iter().all(|x| fs.iter().all(|f| truthy(&call(f, &[x.clone()]))))))
+}
+
+pub fn c_fnil(a: &[V]) -> V {
+    let f = a[0].clone();
+    let defaults = a[1..].to_vec();
+    fnv(move |xs: &[V]| {
+        let args: Vec<V> = xs
+            .iter()
+            .enumerate()
+            .map(|(i, x)| match (x, defaults.get(i)) {
+                (V::Nil, Some(d)) => d.clone(),
+                _ => x.clone(),
+            })
+            .collect();
+        call(&f, &args)
+    })
+}
+
+fn key_extreme(a: &[V], want: Ordering) -> V {
+    let mut best = a[1].clone();
+    let mut best_k = call(&a[0], &[best.clone()]);
+    for x in &a[2..] {
+        let k = call(&a[0], &[x.clone()]);
+        let o = compare(&k, &best_k);
+        if o == want || o == Ordering::Equal {
+            best = x.clone();
+            best_k = k;
+        }
+    }
+    best
+}
+
+pub fn c_max_key(a: &[V]) -> V {
+    key_extreme(a, Ordering::Greater)
+}
+
+pub fn c_min_key(a: &[V]) -> V {
+    key_extreme(a, Ordering::Less)
+}
+
+pub fn c_reductions(a: &[V]) -> V {
+    let (mut acc, xs) = if a.len() == 2 {
+        let xs = items(&a[1]);
+        if xs.is_empty() {
+            return listv(vec![call(&a[0], &[])]);
+        }
+        (xs[0].clone(), xs[1..].to_vec())
+    } else {
+        (a[1].clone(), items(&a[2]))
+    };
+    let mut out = vec![acc.clone()];
+    for x in xs {
+        acc = call(&a[0], &[acc, x]);
+        if truthy(&c_reduced_Q(&[acc.clone()])) {
+            out.push(c_unreduced(&[acc]));
+            return listv(out);
+        }
+        out.push(acc.clone());
+    }
+    listv(out)
+}
+
+pub fn c_dedupe(a: &[V]) -> V {
+    let mut out: Vec<V> = Vec::new();
+    for x in items(&a[0]) {
+        if out.last().map_or(true, |y| !eq(y, &x)) {
+            out.push(x);
+        }
+    }
+    listv(out)
+}
+
+pub fn c_take_last(a: &[V]) -> V {
+    let xs = items(&a[1]);
+    let n = (to_i64(&a[0]).max(0) as usize).min(xs.len());
+    if n == 0 { V::Nil } else { listv(xs[xs.len() - n..].to_vec()) }
+}
+
+pub fn c_drop_last(a: &[V]) -> V {
+    let (n, coll) = if a.len() == 1 { (1, &a[0]) } else { (to_i64(&a[0]).max(0) as usize, &a[1]) };
+    let xs = items(coll);
+    listv(xs[..xs.len().saturating_sub(n)].to_vec())
+}
+
+pub fn c_butlast(a: &[V]) -> V {
+    let xs = items(&a[0]);
+    if xs.len() <= 1 { V::Nil } else { listv(xs[..xs.len() - 1].to_vec()) }
+}
+
+pub fn c_rseq(a: &[V]) -> V {
+    let xs = items(&a[0]);
+    if xs.is_empty() { V::Nil } else { c_reverse(a) }
+}
+
+pub fn c_subvec(a: &[V]) -> V {
+    let xs = items(&a[0]);
+    let start = to_i64(&a[1]).max(0) as usize;
+    let end = a.get(2).map_or(xs.len(), |e| to_i64(e).max(0) as usize);
+    if start > end || end > xs.len() {
+        fail("Index out of bounds");
+    }
+    vecv(xs[start..end].to_vec())
+}
+
+pub fn c_run_B(a: &[V]) -> V {
+    let mut cur = a[1].clone();
+    while let Some((x, rest)) = seq_step(&cur) {
+        call(&a[0], &[x]);
+        cur = rest;
+    }
+    V::Nil
+}
+
+pub fn c_sorted_map(a: &[V]) -> V {
+    let mut pairs: Vec<(V, V)> = Vec::new();
+    for c in a.chunks(2) {
+        let v = c.get(1).cloned().unwrap_or(V::Nil);
+        match pairs.iter().position(|(k, _)| eq(k, &c[0])) {
+            Some(i) => pairs[i].1 = v,
+            None => pairs.push((c[0].clone(), v)),
+        }
+    }
+    pairs.sort_by(|p, q| compare(&p.0, &q.0));
+    V::Map(Rc::new(pairs))
+}
+
+pub fn c_sorted_set(a: &[V]) -> V {
+    let mut xs = items(&setv(a.to_vec()));
+    xs.sort_by(compare);
+    V::Set(Rc::new(xs))
+}
+
+pub fn c_reversible_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Vector(_)))
+}
+
+pub fn c_seqable_Q(a: &[V]) -> V {
+    V::Bool(matches!(
+        a[0],
+        V::Nil | V::Str(_) | V::Vector(_) | V::List(_) | V::Map(_) | V::Set(_) | V::Lazy(_)
+    ) || is_record(&a[0]))
+}
+
+pub fn c_associative_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Map(_) | V::Vector(_)) || is_record(&a[0]))
+}
+
+pub fn c_counted_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Map(_) | V::Vector(_) | V::List(_) | V::Set(_)) || is_record(&a[0]))
+}
+
+pub fn c_sequential_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Vector(_) | V::List(_) | V::Lazy(_)))
+}
+
+pub fn c_ifn_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Fn(_) | V::Kw(_) | V::Sym(_) | V::Map(_) | V::Set(_) | V::Vector(_)))
+}
+
+pub fn c_bit_and(a: &[V]) -> V {
+    V::Int(a.iter().map(to_i64).fold(-1, |x, y| x & y))
+}
+
+pub fn c_bit_or(a: &[V]) -> V {
+    V::Int(a.iter().map(to_i64).fold(0, |x, y| x | y))
+}
+
+pub fn c_bit_xor(a: &[V]) -> V {
+    V::Int(a.iter().map(to_i64).fold(0, |x, y| x ^ y))
+}
+
+pub fn c_bit_not(a: &[V]) -> V {
+    V::Int(!to_i64(&a[0]))
+}
+
+pub fn c_bit_shift_left(a: &[V]) -> V {
+    V::Int(to_i64(&a[0]).wrapping_shl(to_i64(&a[1]) as u32))
+}
+
+pub fn c_bit_shift_right(a: &[V]) -> V {
+    V::Int(to_i64(&a[0]).wrapping_shr(to_i64(&a[1]) as u32))
+}
+
+pub fn c_long(a: &[V]) -> V {
+    V::Int(to_i64(&a[0]))
+}
+
+pub fn c_int(a: &[V]) -> V {
+    match &a[0] {
+        V::Char(c) => V::Int(*c as i64),
+        other => V::Int(to_i64(other)),
+    }
+}
+
+pub fn c_double(a: &[V]) -> V {
+    V::Float(num(&a[0]))
+}
+
+pub fn c_float(a: &[V]) -> V {
+    V::Float(num(&a[0]))
+}
+
+pub fn c_parse_long(a: &[V]) -> V {
+    disp(&a[0]).trim().parse::<i64>().map(V::Int).unwrap_or(V::Nil)
+}
+
+pub fn c_parse_double(a: &[V]) -> V {
+    disp(&a[0]).trim().parse::<f64>().map(V::Float).unwrap_or(V::Nil)
+}
+
+pub fn c_parse_boolean(a: &[V]) -> V {
+    match disp(&a[0]).as_str() {
+        "true" => V::Bool(true),
+        "false" => V::Bool(false),
+        _ => V::Nil,
+    }
+}
+
+thread_local! {
+    static RNG: std::cell::Cell<u64> = std::cell::Cell::new({
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        t ^ 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64).rotate_left(32)
+    });
+}
+
+fn next_random() -> u64 {
+    RNG.with(|r| {
+        // xorshift64*
+        let mut x = r.get();
+        if x == 0 {
+            x = 0x2545_F491_4F6C_DD1D;
+        }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        r.set(x);
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    })
+}
+
+pub fn c_rand(a: &[V]) -> V {
+    let x = (next_random() >> 11) as f64 / (1u64 << 53) as f64;
+    V::Float(if a.is_empty() { x } else { x * num(&a[0]) })
+}
+
+pub fn c_rand_int(a: &[V]) -> V {
+    let n = to_i64(&a[0]);
+    if n <= 0 {
+        return V::Int(0);
+    }
+    V::Int((next_random() % n as u64) as i64)
+}
+
+pub fn c_rand_nth(a: &[V]) -> V {
+    let xs = items(&a[0]);
+    if xs.is_empty() {
+        fail("rand-nth of an empty collection");
+    }
+    xs[(next_random() % xs.len() as u64) as usize].clone()
+}
+
+pub fn c_shuffle(a: &[V]) -> V {
+    let mut xs = items(&a[0]);
+    for i in (1..xs.len()).rev() {
+        let j = (next_random() % (i as u64 + 1)) as usize;
+        xs.swap(i, j);
+    }
+    vecv(xs)
+}
+
+pub fn c_random_uuid(_a: &[V]) -> V {
+    let hi = next_random();
+    let lo = next_random();
+    let hex = format!("{:016x}{:016x}", hi, lo);
+    s(&format!(
+        "{}-{}-4{}-{}{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[13..16],
+        ["8", "9", "a", "b"][(lo % 4) as usize],
+        &hex[17..20],
+        &hex[20..32]
+    ))
+}
+
+// Arrays are mutable vectors held in an atom.
+pub fn c_into_array(a: &[V]) -> V {
+    c_atom(&[vecv(items(a.last().unwrap_or(&V::Nil)))])
+}
+
+pub fn c_make_array(a: &[V]) -> V {
+    let n = to_i64(a.last().unwrap_or(&V::Int(0))).max(0);
+    c_atom(&[vecv((0..n).map(|_| V::Nil).collect())])
+}
+
+pub fn c_aget(a: &[V]) -> V {
+    let mut cur = a[0].clone();
+    for i in &a[1..] {
+        let xs = match &cur {
+            V::Atom(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        cur = c_nth(&[xs, i.clone()]);
+    }
+    cur
+}
+
+pub fn c_aset(a: &[V]) -> V {
+    let target = if a.len() > 3 { c_aget(&a[..a.len() - 2]) } else { a[0].clone() };
+    let i = a[a.len() - 2].clone();
+    let v = a[a.len() - 1].clone();
+    match &target {
+        V::Atom(c) => {
+            let new = c_assoc(&[c.borrow().clone(), i, v.clone()]);
+            *c.borrow_mut() = new;
+            v
+        }
+        _ => fail("aset expects an array"),
+    }
+}
+
+pub fn c_alength(a: &[V]) -> V {
+    match &a[0] {
+        V::Atom(c) => c_count(&[c.borrow().clone()]),
+        other => c_count(&[other.clone()]),
+    }
+}
+
+pub fn c_re_pattern(a: &[V]) -> V {
+    a[0].clone()
+}
+
+// Regular expressions support literals, classes (\d \w \s [..] .), and the
+// quantifiers * + ? on single atoms, matched by backtracking.
+#[derive(Clone)]
+enum ReAtom {
+    Lit(char),
+    Any,
+    Class(Vec<(char, char)>, bool),
+}
+
+fn re_parse(p: &str) -> Vec<(ReAtom, char)> {
+    let cs: Vec<char> = p.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let class_of = |c: char| -> ReAtom {
+        match c {
+            'd' => ReAtom::Class(vec![('0', '9')], false),
+            'D' => ReAtom::Class(vec![('0', '9')], true),
+            'w' => ReAtom::Class(vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')], false),
+            'W' => ReAtom::Class(vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')], true),
+            's' => ReAtom::Class(vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')], false),
+            'S' => ReAtom::Class(vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')], true),
+            'n' => ReAtom::Lit('\n'),
+            't' => ReAtom::Lit('\t'),
+            other => ReAtom::Lit(other),
+        }
+    };
+    while i < cs.len() {
+        let atom = match cs[i] {
+            '\\' if i + 1 < cs.len() => {
+                i += 1;
+                class_of(cs[i])
+            }
+            '.' => ReAtom::Any,
+            '[' => {
+                let mut j = i + 1;
+                let neg = cs.get(j) == Some(&'^');
+                if neg {
+                    j += 1;
+                }
+                let mut ranges = Vec::new();
+                while j < cs.len() && cs[j] != ']' {
+                    let c = if cs[j] == '\\' && j + 1 < cs.len() {
+                        j += 1;
+                        if let ReAtom::Class(rs, false) = class_of(cs[j]) {
+                            ranges.extend(rs);
+                            j += 1;
+                            continue;
+                        }
+                        cs[j]
+                    } else {
+                        cs[j]
+                    };
+                    if j + 2 < cs.len() && cs[j + 1] == '-' && cs[j + 2] != ']' {
+                        ranges.push((c, cs[j + 2]));
+                        j += 3;
+                    } else {
+                        ranges.push((c, c));
+                        j += 1;
+                    }
+                }
+                i = j;
+                ReAtom::Class(ranges, neg)
+            }
+            c => ReAtom::Lit(c),
+        };
+        i += 1;
+        let q = match cs.get(i) {
+            Some(&c) if c == '*' || c == '+' || c == '?' => {
+                i += 1;
+                c
+            }
+            _ => ' ',
+        };
+        out.push((atom, q));
+    }
+    out
+}
+
+fn re_atom_matches(a: &ReAtom, c: char) -> bool {
+    match a {
+        ReAtom::Lit(x) => *x == c,
+        ReAtom::Any => c != '\n',
+        ReAtom::Class(rs, neg) => rs.iter().any(|(lo, hi)| *lo <= c && c <= *hi) != *neg,
+    }
+}
+
+fn re_match_here(re: &[(ReAtom, char)], s: &[char], i: usize) -> Option<usize> {
+    let Some(((atom, q), rest)) = re.split_first() else { return Some(i) };
+    match q {
+        '*' | '+' => {
+            let mut j = i;
+            while j < s.len() && re_atom_matches(atom, s[j]) {
+                j += 1;
+            }
+            let min = if *q == '+' { i + 1 } else { i };
+            loop {
+                if j < min {
+                    return None;
+                }
+                if let Some(e) = re_match_here(rest, s, j) {
+                    return Some(e);
+                }
+                if j == 0 {
+                    return None;
+                }
+                j -= 1;
+            }
+        }
+        '?' => {
+            if i < s.len() && re_atom_matches(atom, s[i]) {
+                if let Some(e) = re_match_here(rest, s, i + 1) {
+                    return Some(e);
+                }
+            }
+            re_match_here(rest, s, i)
+        }
+        _ => {
+            if i < s.len() && re_atom_matches(atom, s[i]) {
+                re_match_here(rest, s, i + 1)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn re_find_all(pattern: &str, text: &str) -> Vec<String> {
+    let re = re_parse(pattern);
+    let cs: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i <= cs.len() {
+        match re_match_here(&re, &cs, i) {
+            Some(e) => {
+                out.push(cs[i..e].iter().collect());
+                i = if e > i { e } else { i + 1 };
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+pub fn c_re_seq(a: &[V]) -> V {
+    let ms = re_find_all(&disp(&a[0]), &disp(&a[1]));
+    if ms.is_empty() { V::Nil } else { listv(ms.iter().map(|m| s(m)).collect()) }
+}
+
+pub fn c_re_find(a: &[V]) -> V {
+    re_find_all(&disp(&a[0]), &disp(&a[1])).first().map_or(V::Nil, |m| s(m))
+}
+
+pub fn c_re_matches(a: &[V]) -> V {
+    let re = re_parse(&disp(&a[0]));
+    let cs: Vec<char> = disp(&a[1]).chars().collect();
+    match re_match_here(&re, &cs, 0) {
+        Some(e) if e == cs.len() => a[1].clone(),
+        _ => V::Nil,
+    }
+}
+
+pub fn c_namespace_munge(a: &[V]) -> V {
+    s(&disp(&a[0]).replace('-', "_"))
+}
+
+pub fn c_namespace(a: &[V]) -> V {
+    match &a[0] {
+        V::Kw(x) | V::Sym(x) => match x.rsplit_once('/') {
+            Some((ns, _)) => s(ns),
+            None => V::Nil,
+        },
+        _ => V::Nil,
+    }
+}
+
+pub fn c_interleave(a: &[V]) -> V {
+    let cols: Vec<Vec<V>> = a.iter().map(items).collect();
+    let n = cols.iter().map(|c| c.len()).min().unwrap_or(0);
+    let mut out = Vec::new();
+    for i in 0..n {
+        for c in &cols {
+            out.push(c[i].clone());
+        }
+    }
+    listv(out)
+}
+
+pub fn c_interpose(a: &[V]) -> V {
+    let mut out = Vec::new();
+    for (i, x) in items(&a[1]).into_iter().enumerate() {
+        if i > 0 {
+            out.push(a[0].clone());
+        }
+        out.push(x);
+    }
+    listv(out)
+}
+
+pub fn c_not_any_Q(a: &[V]) -> V {
+    V::Bool(!truthy(&c_some(a)))
+}
+
+pub fn c_not_every_Q(a: &[V]) -> V {
+    V::Bool(!truthy(&c_every_Q(a)))
+}
+
+pub fn c_select_keys(a: &[V]) -> V {
+    let mut out = Vec::new();
+    for k in items(&a[1]) {
+        if let Some(v) = get_in(&a[0], &k) {
+            out.push(k);
+            out.push(v);
+        }
+    }
+    mapv(out)
+}
+
+pub fn c_find(a: &[V]) -> V {
+    match get_in(&a[0], &a[1]) {
+        Some(v) if !matches!(a[0], V::Set(_)) => vecv(vec![a[1].clone(), v]),
+        _ => V::Nil,
+    }
+}
+
+pub fn c_key(a: &[V]) -> V {
+    c_first(a)
+}
+
+pub fn c_val(a: &[V]) -> V {
+    c_second(a)
+}
+
+pub fn c_merge_with(a: &[V]) -> V {
+    let mut cur = V::Nil;
+    for m in &a[1..] {
+        let Some(entries) = map_entries(m) else { continue };
+        if matches!(cur, V::Nil) {
+            cur = V::Map(Rc::new(Vec::new()));
+        }
+        for (k, v) in entries.iter() {
+            let nv = match get_in(&cur, k) {
+                Some(old) => call(&a[0], &[old, v.clone()]),
+                None => v.clone(),
+            };
+            cur = map_put(&cur, k.clone(), nv);
+        }
+    }
+    cur
+}
+
+pub fn c_update_keys(a: &[V]) -> V {
+    let mut out = Vec::new();
+    for (k, v) in map_entries(&a[0]).map(|e| (**e).clone()).unwrap_or_default() {
+        out.push(call(&a[1], &[k]));
+        out.push(v);
+    }
+    mapv(out)
+}
+
+pub fn c_update_vals(a: &[V]) -> V {
+    let mut out = Vec::new();
+    for (k, v) in map_entries(&a[0]).map(|e| (**e).clone()).unwrap_or_default() {
+        out.push(k);
+        out.push(call(&a[1], &[v]));
+    }
+    mapv(out)
+}
+
+pub fn c_compare(a: &[V]) -> V {
+    V::Int(match compare(&a[0], &a[1]) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    })
+}
+
+pub fn c_nthnext(a: &[V]) -> V {
+    c_seq(&[c_drop(&[a[1].clone(), a[0].clone()])])
+}
+
+pub fn c_nthrest(a: &[V]) -> V {
+    c_drop(&[a[1].clone(), a[0].clone()])
+}
+
+pub fn c_split_at(a: &[V]) -> V {
+    vecv(vec![c_take(a), c_drop(a)])
+}
+
+pub fn c_split_with(a: &[V]) -> V {
+    vecv(vec![c_take_while(a), c_drop_while(a)])
+}
+
+pub fn c_partition_all(a: &[V]) -> V {
+    let n = to_i64(&a[0]).max(1) as usize;
+    let (step, coll) = if a.len() > 2 { (to_i64(&a[1]).max(1) as usize, &a[2]) } else { (n, &a[1]) };
+    let xs = items(coll);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < xs.len() {
+        out.push(listv(xs[i..(i + n).min(xs.len())].to_vec()));
+        i += step;
+    }
+    listv(out)
+}
+
+pub fn c_last_index_of(a: &[V]) -> V {
+    let xs = items(&a[0]);
+    V::Int(xs.iter().rposition(|x| eq(x, &a[1])).map_or(-1, |i| i as i64))
+}
+
+pub fn c_mapcat_indexed(a: &[V]) -> V {
+    c_apply(&[fnv(c_concat), c_map_indexed(a)])
+}
+
+pub fn c_type(a: &[V]) -> V {
+    s(&type_keys(&a[0])[0])
+}
+
+pub fn c_gensym(a: &[V]) -> V {
+    thread_local!(static N: std::cell::Cell<u64> = std::cell::Cell::new(0));
+    let n = N.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    });
+    let prefix = a.first().map_or("G__".to_string(), disp);
+    sym(&format!("{}{}", prefix, n))
+}
+
+pub fn c_print_str(a: &[V]) -> V {
+    s(&a.iter().map(|x| pr(x, false)).collect::<Vec<_>>().join(" "))
+}
+
+pub fn c_println_str(a: &[V]) -> V {
+    s(&format!("{}\n", disp(&c_print_str(a))))
+}
+
+pub fn c_prn_str(a: &[V]) -> V {
+    s(&format!("{}\n", disp(&c_pr_str(a))))
+}
+
+pub fn c_newline(_a: &[V]) -> V {
+    println!();
+    V::Nil
+}
+
+pub fn c_flush(_a: &[V]) -> V {
+    let _ = std::io::stdout().flush();
+    V::Nil
+}
+
+pub fn c_char(a: &[V]) -> V {
+    match &a[0] {
+        V::Char(_) => a[0].clone(),
+        other => char::from_u32(to_i64(other) as u32).map_or(V::Nil, V::Char),
+    }
+}
+
+pub fn c_char_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Char(_)))
+}
+
+pub fn c_boolean_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Bool(_)))
+}
+
+pub fn c_double_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Float(_)))
+}
+
+pub fn c_float_Q(a: &[V]) -> V {
+    c_double_Q(a)
+}
+
+pub fn c_nat_int_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Int(i) if i >= 0))
+}
+
+pub fn c_pos_int_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Int(i) if i > 0))
+}
+
+pub fn c_neg_int_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Int(i) if i < 0))
+}
+
+pub fn c_any_Q(_a: &[V]) -> V {
+    V::Bool(true)
+}
+
+pub fn c_distinct_Q(a: &[V]) -> V {
+    V::Bool(seq_cow(&setv(a.to_vec())).len() == a.len())
+}
+
+// ---- clojure.spec.alpha (a small subset) -------------------------------------
+// Specs are predicates (functions or sets), registered keywords, or tagged
+// maps built by spec_and, spec_or, spec_keys, spec_nilable and spec_coll_of.
+
+thread_local! {
+    static SPECS: RefCell<Vec<(V, V)>> = RefCell::new(Vec::new());
+}
+
+fn spec_resolve(spec: &V) -> V {
+    if let V::Kw(_) = spec {
+        if let Some(v) = SPECS.with(|r| r.borrow().iter().find(|(k, _)| eq(k, spec)).map(|(_, v)| v.clone())) {
+            return spec_resolve(&v);
+        }
+        fail(&format!("Unable to resolve spec: {}", pr(spec, true)));
+    }
+    spec.clone()
+}
+
+fn spec_tag(spec: &V) -> Option<String> {
+    match spec {
+        V::Map(_) => match get_in(spec, &kw("clojure.spec.alpha/op")) {
+            Some(V::Kw(op)) => Some(op.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn spec_invalid() -> V {
+    kw("clojure.spec.alpha/invalid")
+}
+
+fn spec_conform_value(spec: &V, x: &V) -> V {
+    let spec = spec_resolve(spec);
+    let field = |k: &str| c_get(&[spec.clone(), kw(k)]);
+    match spec_tag(&spec).as_deref() {
+        Some("and") => {
+            let mut cur = x.clone();
+            for p in items(&field("specs")) {
+                cur = spec_conform_value(&p, &cur);
+                if eq(&cur, &spec_invalid()) {
+                    return cur;
+                }
+            }
+            cur
+        }
+        Some("or") => {
+            let parts = items(&field("specs"));
+            for pair in parts.chunks(2) {
+                let r = spec_conform_value(&pair[1], x);
+                if !eq(&r, &spec_invalid()) {
+                    return vecv(vec![pair[0].clone(), r]);
+                }
+            }
+            spec_invalid()
+        }
+        Some("nilable") => {
+            if matches!(x, V::Nil) { V::Nil } else { spec_conform_value(&field("spec"), x) }
+        }
+        Some("coll-of") => {
+            if !matches!(x, V::Vector(_) | V::List(_) | V::Set(_) | V::Lazy(_) | V::Nil) {
+                return spec_invalid();
+            }
+            for item in items(x) {
+                if eq(&spec_conform_value(&field("spec"), &item), &spec_invalid()) {
+                    return spec_invalid();
+                }
+            }
+            x.clone()
+        }
+        Some("keys") => {
+            if map_entries(x).is_none() {
+                return spec_invalid();
+            }
+            for k in items(&field("req")) {
+                match get_in(x, &k) {
+                    Some(v) => {
+                        let registered = SPECS.with(|r| r.borrow().iter().any(|(kk, _)| eq(kk, &k)));
+                        if registered && eq(&spec_conform_value(&k, &v), &spec_invalid()) {
+                            return spec_invalid();
+                        }
+                    }
+                    None => return spec_invalid(),
+                }
+            }
+            for k in items(&field("opt")) {
+                if let Some(v) = get_in(x, &k) {
+                    let registered = SPECS.with(|r| r.borrow().iter().any(|(kk, _)| eq(kk, &k)));
+                    if registered && eq(&spec_conform_value(&k, &v), &spec_invalid()) {
+                        return spec_invalid();
+                    }
+                }
+            }
+            x.clone()
+        }
+        _ => {
+            if truthy(&call(&spec, &[x.clone()])) { x.clone() } else { spec_invalid() }
+        }
+    }
+}
+
+fn spec_name(spec: &V) -> String {
+    match spec_tag(spec) {
+        Some(op) => op,
+        None => match spec {
+            V::Kw(_) => pr(spec, true),
+            _ => "pred".to_string(),
+        },
+    }
+}
+
+fn spec_op(op: &str, rest: Vec<V>) -> V {
+    let mut xs = vec![kw("clojure.spec.alpha/op"), kw(op)];
+    xs.extend(rest);
+    mapv(xs)
+}
+
+pub fn spec_def(a: &[V]) -> V {
+    SPECS.with(|r| {
+        let mut r = r.borrow_mut();
+        match r.iter().position(|(k, _)| eq(k, &a[0])) {
+            Some(i) => r[i].1 = a[1].clone(),
+            None => r.push((a[0].clone(), a[1].clone())),
+        }
+    });
+    a[0].clone()
+}
+
+pub fn spec_and(a: &[V]) -> V {
+    spec_op("and", vec![kw("specs"), vecv(a.to_vec())])
+}
+
+pub fn spec_or(a: &[V]) -> V {
+    spec_op("or", vec![kw("specs"), vecv(a.to_vec())])
+}
+
+pub fn spec_nilable(a: &[V]) -> V {
+    spec_op("nilable", vec![kw("spec"), a[0].clone()])
+}
+
+pub fn spec_coll_of(a: &[V]) -> V {
+    spec_op("coll-of", vec![kw("spec"), a[0].clone()])
+}
+
+pub fn spec_keys(a: &[V]) -> V {
+    let opts = mapv(a.to_vec());
+    let get = |k: &str| {
+        let mut out = items(&c_get(&[opts.clone(), kw(k)]));
+        out.extend(items(&c_get(&[opts.clone(), kw(&format!("{}-un", k))])));
+        vecv(out)
+    };
+    spec_op("keys", vec![kw("req"), get("req"), kw("opt"), get("opt")])
+}
+
+pub fn spec_valid_Q(a: &[V]) -> V {
+    V::Bool(!eq(&spec_conform_value(&a[0], &a[1]), &spec_invalid()))
+}
+
+pub fn spec_conform(a: &[V]) -> V {
+    spec_conform_value(&a[0], &a[1])
+}
+
+pub fn spec_explain_str(a: &[V]) -> V {
+    if truthy(&spec_valid_Q(a)) {
+        return s("Success!\n");
+    }
+    let spec = spec_resolve(&a[0]);
+    s(&format!("{} - failed: {}\n", pr(&a[1], true), spec_name(&spec)))
+}
+
+pub fn spec_explain(a: &[V]) -> V {
+    print!("{}", disp(&spec_explain_str(a)));
+    V::Nil
+}
+
+pub fn spec_assert(a: &[V]) -> V {
+    if truthy(&spec_valid_Q(a)) {
+        a[1].clone()
+    } else {
+        throw_val(c_ex_info(&[spec_explain_str(a), V::Nil]))
+    }
 }

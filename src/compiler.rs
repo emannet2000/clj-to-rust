@@ -79,6 +79,7 @@ fn lib_prefix(lib: &str) -> Option<&'static str> {
     match lib {
         "dart:math" => Some("math_"),
         "clojure.string" | "cljd.string" => Some("str_"),
+        "clojure.spec.alpha" | "cljs.spec.alpha" | "cljd.spec.alpha" => Some("spec_"),
         _ => None,
     }
 }
@@ -239,7 +240,7 @@ impl Compiler {
             code
         };
         Ok(format!(
-            "thread_local! {{\n    static d_{}: V = {};\n}}\n",
+            "thread_local! {{\n    static d_{}: RefCell<V> = RefCell::new({});\n}}\n",
             munge(name),
             code
         ))
@@ -487,7 +488,7 @@ impl Compiler {
             match self.defs.get(name) {
                 Some(DefKind::Fn) => return Ok(format!("fnv(f_{})", munge(name))),
                 Some(DefKind::Var) => {
-                    return Ok(format!("d_{}.with(|v| v.clone())", munge(name)))
+                    return Ok(format!("d_{}.with(|v| v.borrow().clone())", munge(name)))
                 }
                 None => {}
             }
@@ -542,7 +543,7 @@ impl Compiler {
             }
             if let Some(DefKind::Var) = self.defs.get(name) {
                 return Ok(format!(
-                    "call(&d_{}.with(|v| v.clone()), &[{}])",
+                    "call(&d_{}.with(|v| v.borrow().clone()), &[{}])",
                     munge(name),
                     argv
                 ));
@@ -550,7 +551,7 @@ impl Compiler {
             if let Some(r) = self.refers.get(name) {
                 return Ok(format!("{}(&[{}])", r, argv));
             }
-            if name.contains('/') {
+            if name.contains('/') && name != "/" {
                 if let Some(r) = self.qualified(name) {
                     return Ok(format!("{}(&[{}])", r, argv));
                 }
@@ -655,6 +656,7 @@ impl Compiler {
             "dotimes" => self.dotimes_form(f, args, env)?,
             "when-let" | "if-let" => self.if_let_form(f, name, args, env)?,
             "try" => self.try_form(f, args, env)?,
+            "binding" => self.binding_form(f, args, env)?,
             "throw" => {
                 let Some(x) = args.first() else { return err(f, "throw needs a value") };
                 format!("throw_val({})", self.expr(x, env)?)
@@ -1132,6 +1134,41 @@ impl Compiler {
             stmts.join(" "),
             then
         ))
+    }
+
+    /// `(binding [*v* x] body)`: the globals take the new values while the
+    /// body runs, and get their old values back afterwards, even on a throw.
+    fn binding_form(&mut self, f: &Form, args: &[Form], env: &Env) -> R<String> {
+        let Some(K::Vector(bs)) = args.first().map(|x| &x.k) else {
+            return err(f, "binding needs a binding vector");
+        };
+        if bs.len() % 2 != 0 {
+            return err(f, "binding needs an even number of binding forms");
+        }
+        let mut code = String::from("{ ");
+        let mut vars = Vec::new();
+        for pair in bs.chunks(2) {
+            let Some(name) = sym_name(&pair[0]) else {
+                return err(&pair[0], "binding expects a var name");
+            };
+            if self.defs.get(name) != Some(&DefKind::Var) {
+                return err(&pair[0], format!("unable to resolve var '{}' in binding", name));
+            }
+            let t = self.fresh("b");
+            code.push_str(&format!("let {} = {}; ", t, self.expr(&pair[1], env)?));
+            vars.push((munge(name), t));
+        }
+        for (var, t) in &vars {
+            code.push_str(&format!("let {t} = d_{var}.with(|v| v.replace({t})); "));
+        }
+        let body = self.do_block(&args[1..], env)?;
+        let r = self.fresh("res");
+        code.push_str(&format!("let {r} = catch_clj(|| {body}); "));
+        for (var, t) in &vars {
+            code.push_str(&format!("d_{var}.with(|v| *v.borrow_mut() = {t}); "));
+        }
+        code.push_str(&format!("match {r} {{ Ok(v) => v, Err(e) => throw_val(e) }} }}"));
+        Ok(code)
     }
 
     fn try_form(&mut self, f: &Form, args: &[Form], env: &Env) -> R<String> {

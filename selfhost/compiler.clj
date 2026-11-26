@@ -73,6 +73,7 @@
   (case lib
     "dart:math" "math_"
     ("clojure.string" "cljd.string") "str_"
+    ("clojure.spec.alpha" "cljs.spec.alpha" "cljd.spec.alpha") "spec_"
     nil))
 
 ;; ---------------------------------------------------------------------------
@@ -164,7 +165,7 @@
           code (if (:repl @st)
                  (str "cljd_repl_global(" (rust-str name) ", || " code ")")
                  code)]
-      (str "thread_local! {\n    static d_" (cf-munge name) ": V = " code ";\n}\n"))))
+      (str "thread_local! {\n    static d_" (cf-munge name) ": RefCell<V> = RefCell::new(" code ");\n}\n"))))
 
 (defn cf-defn-item [st f xs]
   (let [name (cf-sym-name (get xs 1))]
@@ -336,7 +337,7 @@
       (str r ".clone()")
       (case (get (:defs @st) name)
         :fn (str "fnv(f_" (cf-munge name) ")")
-        :var (str "d_" (cf-munge name) ".with(|v| v.clone())")
+        :var (str "d_" (cf-munge name) ".with(|v| v.borrow().clone())")
         (if-let [r (get (:refers @st) name)]
           (str "fnv(" r ")")
           (let [core (str "c_" (cf-munge name))]
@@ -367,10 +368,10 @@
         (str "call(&" r ", &[" argv "])")
         (case (get (:defs @st) name)
           :fn (str "f_" (cf-munge name) "(&[" argv "])")
-          :var (str "call(&d_" (cf-munge name) ".with(|v| v.clone()), &[" argv "])")
+          :var (str "call(&d_" (cf-munge name) ".with(|v| v.borrow().clone()), &[" argv "])")
           (if-let [r (get (:refers @st) name)]
             (str r "(&[" argv "])")
-            (if (str/includes? name "/")
+            (if (and (str/includes? name "/") (not= name "/"))
               (if-let [r (cf-qualified st name)]
                 (str r "(&[" argv "])")
                 (cf-err f (str "unable to resolve symbol '" name "'")))
@@ -468,6 +469,7 @@
     "dotimes" (cf-dotimes-form st f args env)
     ("when-let" "if-let") (cf-if-let-form st f name args env)
     "try" (cf-try-form st f args env)
+    "binding" (cf-binding-form st f args env)
 
     "throw"
     (if (empty? args)
@@ -842,6 +844,36 @@
                  then0)]
       (str "{ let " t " = " value "; if truthy(&" t ") { "
            (str/join " " stmts) " " then " } else { " els " } }"))))
+
+(defn cf-binding-form [st f args env]
+  (when (not= :vector (:k (first args)))
+    (cf-err f "binding needs a binding vector"))
+  (let [bs (:v (first args))]
+    (when (not= 0 (mod (count bs) 2))
+      (cf-err f "binding needs an even number of binding forms"))
+    (loop [pairs (partition 2 bs) code "{ " vars []]
+      (if (seq pairs)
+        (let [pair (first pairs)
+              name (cf-sym-name (first pair))]
+          (when (nil? name)
+            (cf-err (first pair) "binding expects a var name"))
+          (when (not= :var (get (:defs @st) name))
+            (cf-err (first pair) (str "unable to resolve var '" name "' in binding")))
+          (let [t (cf-fresh st "b")
+                v (cf-expr st (second pair) env)]
+            (recur (rest pairs)
+                   (str code "let " t " = " v "; ")
+                   (conj vars [(cf-munge name) t]))))
+        (let [code2 (reduce (fn [c [var t]]
+                              (str c "let " t " = d_" var ".with(|v| v.replace(" t ")); "))
+                            code vars)
+              body (cf-do-block st (vec (rest args)) env)
+              r (cf-fresh st "res")
+              code3 (reduce (fn [c [var t]]
+                              (str c "d_" var ".with(|v| *v.borrow_mut() = " t "); "))
+                            (str code2 "let " r " = catch_clj(|| " body "); ")
+                            vars)]
+          (str code3 "match " r " { Ok(v) => v, Err(e) => throw_val(e) } }"))))))
 
 (defn cf-try-form [st f args env]
   (let [body (atom [])

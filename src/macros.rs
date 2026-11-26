@@ -470,6 +470,9 @@ fn expand(f: &Form) -> R<Form> {
                     let expanded = value_to_form(&out, f.line, f.column)?;
                     return expand(&expanded);
                 }
+                if let Some(expanded) = crate::desugar::builtin(f, name, xs)? {
+                    return expand(&expanded);
+                }
             }
             K::List(expand_all(xs)?)
         }
@@ -478,6 +481,10 @@ fn expand(f: &Form) -> R<Form> {
         K::Map(xs) => K::Map(expand_all(xs)?),
         K::FnLit(body) => K::FnLit(expand_all(body)?),
         K::Deref(x) => K::Deref(Box::new(expand(x)?)),
+        K::Sym(name) => match crate::desugar::builtin_symbol(f, name) {
+            Some(x) => return Ok(x),
+            None => return Ok(f.clone()),
+        },
         _ => return Ok(f.clone()),
     };
     Ok(Form { k, line: f.line, column: f.column })
@@ -553,6 +560,7 @@ pub fn expand_program(forms: Vec<Form>, base_dir: &Path) -> R<Vec<Form>> {
     }
 
     register(&forms, None)?;
+    crate::desugar::start_program(&forms);
 
     let mut out = Vec::new();
     for f in &forms {
@@ -561,7 +569,21 @@ pub fn expand_program(forms: Vec<Form>, base_dir: &Path) -> R<Vec<Form>> {
                 continue;
             }
         }
-        out.push(expand(f)?);
+        splice_top_level(expand(f)?, &mut out);
     }
     Ok(out)
+}
+
+/// Top-level `(do ...)` forms are spliced, so definitions that macros
+/// produce inside a `do` stay top-level definitions.
+fn splice_top_level(f: Form, out: &mut Vec<Form>) {
+    if let K::List(xs) = &f.k {
+        if xs.len() > 1 && xs.first().and_then(sym_name) == Some("do") {
+            for x in xs[1..].iter().cloned() {
+                splice_top_level(x, out);
+            }
+            return;
+        }
+    }
+    out.push(f);
 }

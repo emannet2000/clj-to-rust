@@ -4,6 +4,7 @@
 //! printing, core functions) followed by the translated program.
 
 mod compiler;
+mod desugar;
 mod macros;
 mod reader;
 mod syntax;

@@ -54,7 +54,7 @@ fi
 echo "== self-hosted compiler on supported examples =="
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/cljd2rust-selfhost.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-for name in hello features macros more; do
+for name in hello features macros more core_more effects errors functions protocols spec; do
   ./stage2 "$HERE/../examples/$name.cljd" -o "$tmp/$name.rs"
   rustc --edition 2021 -o "$tmp/$name" "$tmp/$name.rs"
   timeout 60 "$tmp/$name" >"$tmp/$name.out"
