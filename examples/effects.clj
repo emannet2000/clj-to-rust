@@ -1,5 +1,4 @@
-(ns effects.core
-  (:require ["dart:io" :as io]))
+(ns effects.core)
 
 (def ^:dynamic *mode* :normal)
 
@@ -56,15 +55,13 @@
   (let [worker (agent 0)]
     (send worker inc)
     (send worker + 5)
-    (println "agent" (await (agent-await worker)) @worker))
+    (await worker)
+    (println "agent" @worker @worker))
   (let [p (promise)]
     (deliver p 42)
-    (println "promise" (await (deref p))))
+    (println "promise" @p))
   (let [f (future (+ 1 2))]
-    (println "future" (await (deref f))))
-  (with-open [file (.openSync (io/File. "/tmp/cljd2dart-with-open.txt") :mode io/FileMode.write)]
-    (.writeStringSync file "hi"))
-  (println "with-open" (.lengthSync (io/File. "/tmp/cljd2dart-with-open.txt")))
+    (println "future" @f))
   (locking (atom nil)
     (println "locked"))
   (assert (= 1 1) "arithmetic still works"))

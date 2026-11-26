@@ -1,10 +1,8 @@
 //! Linking required namespaces into one program.
 //!
-//! A `(:require [my.lib :as l])` whose source is a `.cljd` or `.cljc` file
+//! A `(:require [my.lib :as l])` whose source is a `.clj` or `.cljc` file
 //! under the source root is compiled into the same Rust file, ahead of the
 //! namespace that requires it (dependencies first, each namespace once).
-//! A `.clj` file is a macro-only namespace, as in ClojureDart: its macros
-//! are loaded but its code is not compiled.
 //!
 //! The compiler sees a single namespace, so names are made unique here,
 //! after macro expansion: a library's top-level definition `f` in `my.lib`
@@ -24,12 +22,10 @@ type R<T> = Result<T, String>;
 /// Runtime libraries the compiler maps to function prefixes. Must match
 /// `lib_prefix` in compiler.rs.
 const RUNTIME_LIBS: &[&str] = &[
-    "dart:math",
+    "clojure.math",
     "clojure.string",
-    "cljd.string",
     "clojure.spec.alpha",
     "cljs.spec.alpha",
-    "cljd.spec.alpha",
     "clojure.spec.gen.alpha",
     "cljs.spec.gen.alpha",
     "clojure.spec.test.alpha",
@@ -145,7 +141,7 @@ pub fn requires(forms: &[Form]) -> Vec<Require> {
 
 /// The directories a namespace's file may be under: next to the main file,
 /// and the source root implied by the main file's own namespace (for
-/// src/app/core.cljd with `(ns app.core)`, that is src/).
+/// src/app/core.clj with `(ns app.core)`, that is src/).
 pub fn source_roots(base_dir: &Path, main_ns: Option<&str>) -> Vec<PathBuf> {
     let mut roots = vec![base_dir.to_path_buf()];
     if let Some(ns) = main_ns {
@@ -164,12 +160,12 @@ pub fn source_roots(base_dir: &Path, main_ns: Option<&str>) -> Vec<PathBuf> {
 
 /// Finds a namespace's source: (path, forms).
 pub fn find_namespace(lib: &str, roots: &[PathBuf]) -> R<Option<(PathBuf, Vec<Form>)>> {
-    if lib.starts_with("dart:") || RUNTIME_LIBS.contains(&lib) {
+    if RUNTIME_LIBS.contains(&lib) {
         return Ok(None);
     }
     let rel = lib.replace('.', "/").replace('-', "_");
     for root in roots {
-        for ext in ["cljd", "cljc", "clj"] {
+        for ext in ["clj", "cljc"] {
             let path = root.join(format!("{}.{}", rel, ext));
             if let Ok(src) = std::fs::read_to_string(&path) {
                 let mut reader = crate::reader::Reader::new(&src);
@@ -182,10 +178,6 @@ pub fn find_namespace(lib: &str, roots: &[PathBuf]) -> R<Option<(PathBuf, Vec<Fo
         }
     }
     Ok(None)
-}
-
-pub fn is_macro_only(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "clj")
 }
 
 /// The names a namespace defines at the top level (after expansion).

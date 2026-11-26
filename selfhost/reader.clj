@@ -1,4 +1,4 @@
-;; Reader for the self-hosted cljd2rust.
+;; Reader for the self-hosted clj2rust.
 ;;
 ;; Forms are plain maps:
 ;;   {:k :list :v [form ...] :line n}

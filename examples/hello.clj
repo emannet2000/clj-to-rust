@@ -1,5 +1,5 @@
 (ns hello.core
-  (:require ["dart:math" :as math]))
+  (:require [clojure.math :as math]))
 
 (def greeting "Hello")
 
@@ -14,7 +14,7 @@
       (recur (dec i) (* acc i)))))
 
 (defn main []
-  (println (greet "ClojureDart"))
+  (println (greet "Clojure"))
   (println "fact(5) =" (fact 5))
   (println "sqrt(81) =" (math/sqrt 81))
   (let [{:keys [name age] :or {age 0}} {:name "Ada" :age 36}

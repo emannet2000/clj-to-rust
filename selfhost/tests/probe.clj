@@ -1,6 +1,6 @@
 (ns probe
-  (:require [cljd.string :as str]
-            [dart:math :as math]))
+  (:require [clojure.string :as str]
+            [clojure.math :as math]))
 
 (defn arities
   ([] "zero")

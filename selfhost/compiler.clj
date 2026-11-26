@@ -1,7 +1,7 @@
-;; Code generator for the self-hosted cljd2rust: forms -> Rust source.
+;; Code generator for the self-hosted clj2rust: forms -> Rust source.
 ;;
 ;; This is a Clojure port of src/compiler.rs, written in the subset that
-;; cljd2rust itself supports, so the transpiler can compile itself.
+;; clj2rust itself supports, so the transpiler can compile itself.
 
 (defn cf-err [f msg]
   (throw (str "line " (:line f) ": " msg)))
@@ -71,9 +71,9 @@
 
 (defn cf-lib-prefix [lib]
   (case lib
-    "dart:math" "math_"
-    ("clojure.string" "cljd.string") "str_"
-    ("clojure.spec.alpha" "cljs.spec.alpha" "cljd.spec.alpha") "spec_"
+    "clojure.math" "math_"
+    "clojure.string" "str_"
+    ("clojure.spec.alpha" "cljs.spec.alpha") "spec_"
     ("clojure.spec.gen.alpha" "cljs.spec.gen.alpha") "gen_"
     ("clojure.spec.test.alpha" "cljs.spec.test.alpha") "stest_"
     nil))
@@ -110,11 +110,11 @@
     (when (and invoke-main? (= :fn (get (:defs @st) "main")))
       (swap! main-stmts conj "f_main(&[]);"))
     (str (apply str @items)
-         "\nfn __cljd_main() {\n"
+         "\nfn __clj_main() {\n"
          (apply str (map (fn [s] (str "    " s "\n")) @main-stmts))
          (if (:repl @st)
-           "}\n\nfn main() {\n    run_repl_main(__cljd_main);\n}\n"
-           "}\n\nfn main() {\n    run_main(__cljd_main);\n}\n"))))
+           "}\n\nfn main() {\n    run_repl_main(__clj_main);\n}\n"
+           "}\n\nfn main() {\n    run_main(__clj_main);\n}\n"))))
 
 (defn cf-read-ns [st f xs]
   (doseq [clause (drop 2 xs)]
@@ -165,7 +165,7 @@
                   :else (cf-err f "def takes one value"))
           code (cf-expr st value (cf-empty-env))
           code (if (:repl @st)
-                 (str "cljd_repl_global(" (rust-str name) ", || " code ")")
+                 (str "clj_repl_global(" (rust-str name) ", || " code ")")
                  code)]
       (str "static d_" (cf-munge name) ": Var = Var::new(|| RefCell::new(" code "));\n"))))
 
@@ -267,7 +267,7 @@
 
 (defn cf-located [st f code]
   (if (:mapped @st)
-    (str "\n/*@cljd:" (:line f) ":" (get f :column 1) "*/" code "\n/*@cljd:end*/")
+    (str "\n/*@clj:" (:line f) ":" (get f :column 1) "*/" code "\n/*@clj:end*/")
     code))
 
 (defn cf-expr-code [st f env]

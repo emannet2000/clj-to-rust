@@ -186,11 +186,11 @@ fn expands_for_letfn_and_typed_catches() {
 fn writes_a_source_map_with_original_locations() {
     let src = "(defn main []\n  (println (+ 1 2)))\n";
     let program = crate::compiler::compile_source(src, std::path::Path::new("."), true, true).unwrap();
-    let dir = std::env::temp_dir().join(format!("cljd2rust-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("clj2rust-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("main.rs");
     let out = out.to_str().unwrap();
-    rt::cljd_write_rust("main.clj", src, out, &program, true, false).unwrap();
+    rt::clj_write_rust("main.clj", src, out, &program, true, false).unwrap();
     let map = std::fs::read_to_string(format!("{out}.map")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(map.starts_with("{\"version\":1,\"source\":\"main.clj\",\"spans\":["), "{map}");
@@ -260,7 +260,7 @@ fn futures_run_on_other_threads() {
 #[test]
 fn links_required_namespaces_with_their_own_names() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    let src = std::fs::read_to_string(dir.join("multi.cljd")).unwrap();
+    let src = std::fs::read_to_string(dir.join("multi.clj")).unwrap();
     let code = crate::compiler::compile_source(&src, &dir, true, false).unwrap();
     // multi.util/helper and the main namespace's helper are distinct functions.
     assert!(code.contains("fn f_multi_DTutil_x24_helper("), "library function");

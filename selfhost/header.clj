@@ -1,4 +1,4 @@
 (ns selfhost
-  "The self-hosted cljd2rust: a ClojureDart -> Rust transpiler written in the
-  portable Clojure subset that cljd2rust itself compiles."
-  (:require [cljd.string :as str]))
+  "The self-hosted clj2rust: a Clojure -> Rust transpiler written in the
+  portable Clojure subset that clj2rust itself compiles."
+  (:require [clojure.string :as str]))

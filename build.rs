@@ -1,4 +1,4 @@
-// Scans runtime/cljd_rt.rs for the callable library functions (c_*, str_*,
+// Scans runtime/clj_rt.rs for the callable library functions (c_*, str_*,
 // math_*, spec_*, gen_*, stest_*) so the code generator can check that a name exists before it
 // emits a call to it.
 use std::env;
@@ -6,8 +6,8 @@ use std::fs;
 use std::path::Path;
 
 fn main() {
-    println!("cargo:rerun-if-changed=runtime/cljd_rt.rs");
-    let src = fs::read_to_string("runtime/cljd_rt.rs").expect("read runtime");
+    println!("cargo:rerun-if-changed=runtime/clj_rt.rs");
+    let src = fs::read_to_string("runtime/clj_rt.rs").expect("read runtime");
     let mut names = Vec::new();
     for line in src.lines() {
         if let Some(rest) = line.strip_prefix("pub fn ") {

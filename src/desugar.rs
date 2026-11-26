@@ -108,7 +108,7 @@ fn ns() -> String {
     NS.with(|n| n.borrow().clone())
 }
 
-const SPEC_LIBS: &[&str] = &["clojure.spec.alpha", "cljs.spec.alpha", "cljd.spec.alpha"];
+const SPEC_LIBS: &[&str] = &["clojure.spec.alpha", "cljs.spec.alpha"];
 
 /// The operation of a clojure.spec.alpha call (`s/and` -> "and").
 fn spec_op_name(name: &str) -> Option<&str> {
@@ -124,7 +124,7 @@ fn spec_pred_args(op: &str, n: usize) -> Vec<usize> {
         "or" | "alt" | "cat" => (1..n).step_by(2).collect(),
         "nilable" | "*" | "+" | "?" | "spec" | "coll-of" | "every" | "valid?" | "conform" | "unform" | "explain"
         | "explain-str" | "explain-data" | "assert" | "gen" | "exercise" | "form" | "describe" | "with-gen" => vec![0],
-        "map-of" => vec![0, 1],
+        "map-of" | "conformer" => vec![0, 1],
         "def" => vec![1],
         _ => Vec::new(),
     }
@@ -518,9 +518,9 @@ fn constructor(b: &B, f: &Form, class: &str, args: &[Form]) -> R<Form> {
         || short.ends_with("Error")
         || matches!(
             short,
-            "Throwable" | "ExceptionInfo" | "Uri" | "StringBuffer" | "StringBuilder" | "File" | "Date" | "DateTime"
+            "Throwable" | "ExceptionInfo" | "StringBuffer" | "StringBuilder" | "Date"
                 | "Random" | "ArrayList" | "LinkedList" | "Vector" | "ArrayDeque" | "HashMap" | "LinkedHashMap"
-                | "TreeMap" | "HashSet" | "LinkedHashSet" | "TreeSet" | "Object" | "RegExp" | "Pattern" | "Duration"
+                | "TreeMap" | "HashSet" | "LinkedHashSet" | "TreeSet" | "Object" | "Pattern"
         );
     if !known {
         return err(f, format!("interop constructor '{}.' is not supported", class));
@@ -801,7 +801,7 @@ fn extend_methods(b: &B, type_key: &str, specs: &[Form], fields: Option<(&[Strin
     Ok(out)
 }
 
-/// Is `(catch X ...)` typed? `(catch e body)` (ClojureDart) is not.
+/// Is `(catch X ...)` typed? `(catch e body)` is not.
 fn typed_catch(x: &Form) -> bool {
     match &x.k {
         K::Kw(_) => true,

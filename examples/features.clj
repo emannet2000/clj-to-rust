@@ -1,6 +1,6 @@
 (ns features.core
-  (:require [cljd.string :as str]
-            ["dart:math" :as math]))
+  (:require [clojure.string :as str]
+            [clojure.math :as math]))
 
 (defn classify [n]
   (cond

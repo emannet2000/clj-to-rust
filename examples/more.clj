@@ -1,5 +1,5 @@
 (ns more.core
-  (:require [cljd.string :as str]))
+  (:require [clojure.string :as str]))
 
 (defn greet-person [{:keys [name age] :or {age 0}}]
   (str name " is " age))

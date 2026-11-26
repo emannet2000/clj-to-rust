@@ -22,7 +22,20 @@
   :ret int?
   :fn #(= (:ret %) (+ (-> % :args :a) (-> % :args :b))))
 
+(s/def ::flag (s/conformer (fn [x]
+                             (case x "on" true "off" false ::s/invalid))
+                           #(if % "on" "off")))
+
 (defn main []
+  (let [snapshot (s/registry)
+        flag (s/and ::flag boolean?)]
+    (println (s/conform flag "on") (s/valid? flag "off") (s/unform flag false))
+    (println (s/invalid? (s/conform flag "unknown"))
+             (some? (s/explain-data flag "unknown")))
+    (println (contains? snapshot ::flag)
+             (= 'clojure.spec.alpha/conformer (first (s/form ::flag))))
+    (s/def ::flag nil)
+    (println (contains? snapshot ::flag) (nil? (s/get-spec ::flag))))
   (println (s/valid? ::person {:name "Ada" :age 36}) (s/valid? ::person {:name "Ada" :age -1}))
   (println (s/conform ::ingredient [2 :cups]))
   (println (s/conform ::args [true "a" "b" 1 2]) (s/conform ::args [3]))

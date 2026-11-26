@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "cljd2rust"
+name = "clj2rust"
 version = "0.1.0"

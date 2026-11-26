@@ -1,6 +1,6 @@
 (ns macro-util)
 
-;; JVM-only macro namespace: loaded by the frontend, never compiled to Dart.
+;; Macros shared by the example programs.
 
 (defmacro with-label [label & body]
   `(let [result# (do ~@body)]

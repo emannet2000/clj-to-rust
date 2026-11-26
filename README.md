@@ -1,9 +1,8 @@
-# cljd2rust
+# clj2rust
 
-A ClojureDart → Rust source transpiler, written in Rust. This is the Rust port
-of `cljd2dart` (the Dart-target transpiler in the parent directory).
+A Clojure → Rust source transpiler, written in Rust.
 
-Each `.cljd` file becomes one standalone `.rs` file: a small runtime (dynamic
+Each `.clj` file becomes one standalone `.rs` file: a small runtime (dynamic
 values, printing, core functions, exceptions) followed by the translated
 program. The output compiles with plain `rustc`.
 
@@ -11,7 +10,7 @@ program. The output compiles with plain `rustc`.
 
 ```sh
 cargo build --release
-./target/release/cljd2rust examples/hello.cljd -o hello.rs
+./target/release/clj2rust examples/hello.clj -o hello.rs
 rustc --edition 2021 -o hello hello.rs && ./hello
 ```
 
@@ -26,13 +25,13 @@ Use `--build` to emit Rust and its map, invoke `rustc`, and show the original
 Clojure location and excerpt alongside each mapped diagnostic.
 
 ```sh
-./selfhost/stage2 examples/hello.cljd --build -o /tmp/hello.rs
+./selfhost/stage2 examples/hello.clj --build -o /tmp/hello.rs
 /tmp/hello.rs.bin
 ```
 
 ## REPL
 
-Run `./target/release/cljd2rust --repl` or, after bootstrapping,
+Run `./target/release/clj2rust --repl` or, after bootstrapping,
 `./selfhost/stage2 --repl`. The REPL uses `rustc` from your PATH
 (or the executable set by `RUSTC`).
 
@@ -57,7 +56,7 @@ compiler diagnostics include locations in the REPL input.
 cargo test                    # unit tests: persistent maps, lazy seqs, regexes,
                               # sorted collections, futures, compiler errors,
                               # namespace linking, macro code, source maps, REPL
-scripts/test_examples.sh      # transpile, rustc, run and diff examples/*.cljd
+scripts/test_examples.sh      # transpile, rustc, run and diff examples/*.clj
 selfhost/build.sh             # bootstrap, fixed point, examples, probe, CLI
 ```
 
@@ -76,7 +75,7 @@ That script:
 1. regenerates `runtime_text.clj` (the runtime embedded as a string) and
    `rt_fns.clj` (the callable core-function table) from the bootstrap
    compiler’s embedded runtime with `gen.py`;
-2. concatenates the sources into `cljd2rust.clj`;
+2. concatenates the sources into `clj2rust.clj`;
 3. uses the Rust compiler (stage 0) to build `stage1`, then has `stage1`
    build `stage2`, then has `stage2` build `stage3`;
 4. checks the fixed point `stage2.rs == stage3.rs`;
@@ -100,7 +99,7 @@ The sources are split by concern, all in plain Clojure:
 Both compilers use the macro interpreter in `src/macros.rs`. The
 self-hosted compiler embeds it as Rust runtime support and receives expanded
 forms as Clojure data. It can load macro namespaces beside its input and
-compile `examples/macros.cljd` without running the bootstrap executable.
+compile `examples/macros.clj` without running the bootstrap executable.
 
 ## Design
 
@@ -120,7 +119,7 @@ compile `examples/macros.cljd` without running the bootstrap executable.
   arguments and the loop continues after the form. Globals are `Var`
   statics shared by all threads; `binding` pushes a per-thread binding,
   which futures inherit.
-- `runtime/cljd_rt.rs`: the runtime, embedded in every output file.
+- `runtime/clj_rt.rs`: the runtime, embedded in every output file.
   Values can cross threads: reference counts are atomic (`Arc`) and mutable
   cells are read-write locks behind a `RefCell`-style API.
   `build.rs` scans it for `c_*`, `str_*`, `math_*`, `spec_*`, `gen_*` and
@@ -144,7 +143,7 @@ Supported:
   (`->`, `->>`, `cond->`, `cond->>`, `some->`, `some->>`, `as->`, `doto`,
   `..`), `doseq`, `dotimes`, `for` (`:let`, `:when`, `:while`), `while`,
   `letfn`, `binding`, `try`/`catch`/`finally` (several typed catches,
-  ClojureDart's untyped `(catch e ...)`), `throw`, `assert`, `with-open`,
+  and optional untyped `(catch e ...)`), `throw`, `assert`, `with-open`,
   `delay`, `future`, `dosync`, `locking`, `pvalues`, `comment`, `declare`.
 - `defprotocol`/`definterface`, `defrecord` (map behaviour, `->R`,
   `map->R`, `R.`), `deftype` (fields can be `set!` in its methods),
@@ -170,7 +169,7 @@ Supported:
   volatiles, transients, exceptions (`ex-info`, `ex-message`, `ex-data`,
   `ex-cause`; `pr` prints `#error {:cause .. :via [..]}`), `format`,
   random numbers, arrays, `clojure.string` (`split` and `replace` take
-  regexes) and `dart:math`.
+  regexes) and math functions.
 - Regular expressions: groups, non-capturing groups, alternation, classes,
   anchors, `\b`, back references, `* + ? {n,m}` and their lazy forms, and
   `(?i)`. `re-find`, `re-matches` and `re-seq` return a match vector when
@@ -179,36 +178,32 @@ Supported:
   `:opt`, `:req-un`, `:opt-un`), `merge`, `coll-of`/`every` (`:kind`,
   `:count`, `:min-count`, `:max-count`, `:distinct`), `map-of`, `tuple`,
   `int-in`, `double-in`, the regex ops `cat`, `alt`, `*`, `+`, `?`,
-  `valid?`, `conform`, `explain`, `explain-str`, `explain-data` (with
+  `valid?`, `conform`, `conformer`, `unform`, `registry`, `get-spec`, `explain`, `explain-str`, `explain-data` (with
   predicate source forms), `assert`, `form`, `describe`, `fdef`, `gen`,
   `exercise`, `with-gen`; `clojure.spec.gen.alpha` (`sample`, `generate`,
   `elements`, `return`, `fmap`, `such-that`, `one-of`, `choose`, `vector`,
   `tuple` and type generators); `clojure.spec.test.alpha/check`.
-- Interop: string, number and collection methods; `Date.`, `DateTime`
-  (`now`, `parse`, fields), `Duration.`, `Random.`, `ArrayList.`,
-  `HashMap.`, `HashSet.` (mutable), `StringBuilder.`, `Object.`, `Uri.`,
-  `RegExp.`; `Math/...`, `Character/...`, `Integer/...`, `String/format`,
+- Interop: string, number and collection methods; `Date.`, `Instant`
+  (`now`, `parse`, fields), `Random.`, `ArrayList.`,
+  `HashMap.`, `HashSet.` (mutable), `StringBuilder.`, `Object.`,
+  `Pattern.`; `Math/...`, `Character/...`, `Integer/...`, `String/format`,
   `System/getenv`, `System/nanoTime`, `Thread/sleep`, `UUID/randomUUID`;
-  exception constructors; `dart:io` files; `(set! (.-field obj) v)`.
-- Namespaces: `(:require [my.lib :as l :refer [f]])` compiles `my/lib.cljd`
+  exception constructors; `(set! (.-field obj) v)`.
+- Namespaces: `(:require [my.lib :as l :refer [f]])` compiles `my/lib.clj`
   (or `.cljc`) into the program, dependencies first, from the input's
   directory or the source root implied by its `ns`. Each namespace keeps
-  its own names. A required `.clj` file is a macro-only namespace, as in
-  ClojureDart.
+  its own names.
 - Macros: `defmacro`, syntax-quote, auto-gensyms and helper `defn`s. Macro
   code runs in an interpreter that supports `loop`/`recur`, `->`, `case`,
   `try`, `doseq`, `if-let`, full destructuring, and the built-in macros
   above (`for`, `letfn`, interop, ...).
-- Examples: all `examples/*.cljd` programs produce their `.expected` output
+- Examples: the example programs produce their `.expected` output
   with both compilers.
-- Self-hosting: `selfhost/cljd2rust.clj` reproduces itself byte-for-byte
+- Self-hosting: `selfhost/clj2rust.clj` reproduces itself byte-for-byte
   and emits the same Rust as the Rust compiler.
 
 Not supported:
 
-- The ClojureDart Flutter DSL (`f/widget` and the Flutter widget classes):
-  the output is a native Rust program, and there is no Flutter for it to
-  call.
 - Interop with classes outside the emulated set above: the transpiler
   reports the constructor or method instead of emitting broken code.
 - Real STM: transactions do not retry; they run one at a time.
@@ -224,4 +219,4 @@ Known limitations of the runtime:
 - `try` and `binding` bodies are Rust closures; `recur` through them uses
   a parked-argument handoff rather than a direct jump.
 - Division of two integers returns an integer when exact, otherwise a float
-  (`(/ 10 2)` is `5`; the Dart version printed `5.0`).
+  (`(/ 10 2)` is `5`).

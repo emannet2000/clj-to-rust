@@ -8,7 +8,7 @@
   (let [hits (atom 0) xs (lazy-seq (do (swap! hits inc) [9]))]
     (println @hits (first xs) (first xs) @hits))
   (println (gather 3 4 5) (nil? (gather 0)))
-  (println (vec (.map [1 2] (fn [x] (inc x)))))
+  (println (mapv inc [1 2]))
   (println (greet) (greet "Ada"))
   (println (total 1 2 3 4))
   (println (apply total [4 5 6]))
@@ -17,7 +17,6 @@
   (println (loop [x 2 y (+ x 3)] (+ x y)))
   (println (loop [[x y] [2 3]] (if (< x 4) (recur [(inc x) y]) (+ x y))))
   (println (#(count %&) 1 2 3))
-  (println (Uri. :scheme "https" :host "example.com"))
   (println (.. "  hello  " (trim) (toUpperCase)))
   (println (loop [n 100000] (if (zero? n) n (recur (dec n)))))
   (println (vec (for [x [1 2 3] :let [y (* x 2)] :when (> y 2)] y))))

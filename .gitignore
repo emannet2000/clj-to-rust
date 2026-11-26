@@ -11,3 +11,6 @@
 /clj-rust
 /hello.rs
 /hello.clj
+
+/target/
+/cljd2rust

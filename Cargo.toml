@@ -1,12 +1,12 @@
 [package]
-name = "cljd2rust"
+name = "clj2rust"
 version = "0.1.0"
 edition = "2021"
-description = "ClojureDart -> Rust source transpiler"
+description = "Clojure -> Rust source transpiler"
 license = "MIT"
 
 [[bin]]
-name = "cljd2rust"
+name = "clj2rust"
 path = "src/main.rs"
 
 [dependencies]

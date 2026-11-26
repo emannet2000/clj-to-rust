@@ -25,8 +25,8 @@
   (println (greet "you"))
   (let [d (Date. 86400000)]
     (println (.getTime d) (str (.toString d))))
-  (let [d (DateTime/parse "2024-02-29T12:30:00Z")]
-    (println (.-year d) (.-month d) (.-day d) (.-hour d) (.toIso8601String d)))
+  (let [d (Instant/parse "2024-02-29T12:30:00Z")]
+    (println (.-year d) (.-month d) (.-day d) (.-hour d) (.toString d)))
   (let [l (ArrayList.)]
     (.add l 1) (.add l 2) (.add l 3)
     (.remove l 0)
@@ -39,6 +39,6 @@
   (println (Math/max 3 7) (Math/floorMod -7 3) (Integer/toBinaryString 10) (Integer/MAX_VALUE))
   (println (String/format "%5.2f|%-4d|%04d|%s|%x" 3.14159 7 42 "hi" 255))
   (println (format "%s=%d" "x" 3))
-  (println (Character/isDigit \7) (Character/toUpperCase \a) (.charAt "hello" 1) (.padLeft "7" 3 "0"))
+  (println (Character/isDigit \7) (Character/toUpperCase \a) (.charAt "hello" 1) (format "%03d" 7))
   (println (.replace "a.b.c" "." "/") (.replaceAll "a1b22" "\\d+" "#") (.matches "abc" "[a-c]+"))
   (println (.compareTo "a" "b") (.equals [1 2] '(1 2)) (.repeat "ab" 3)))

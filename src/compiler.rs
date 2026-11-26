@@ -1,7 +1,7 @@
 //! Code generator: forms -> Rust source.
 //!
-//! Every ClojureDart expression becomes one Rust expression of type `V`
-//! (the dynamic value type defined in runtime/cljd_rt.rs). Local bindings
+//! Every Clojure expression becomes one Rust expression of type `V`
+//! (the dynamic value type defined in runtime/clj_rt.rs). Local bindings
 //! become `let` statements inside block expressions, `loop`/`recur` become
 //! labelled Rust loops, and closures copy the locals they can see.
 
@@ -82,9 +82,9 @@ fn form(k: K, line: usize) -> Form {
 /// Clojure library name -> Rust prefix for the runtime functions.
 fn lib_prefix(lib: &str) -> Option<&'static str> {
     match lib {
-        "dart:math" => Some("math_"),
-        "clojure.string" | "cljd.string" => Some("str_"),
-        "clojure.spec.alpha" | "cljs.spec.alpha" | "cljd.spec.alpha" => Some("spec_"),
+        "clojure.math" => Some("math_"),
+        "clojure.string" => Some("str_"),
+        "clojure.spec.alpha" | "cljs.spec.alpha" => Some("spec_"),
         "clojure.spec.gen.alpha" | "cljs.spec.gen.alpha" => Some("gen_"),
         "clojure.spec.test.alpha" | "cljs.spec.test.alpha" => Some("stest_"),
         _ => None,
@@ -133,7 +133,7 @@ impl Compiler {
             }
         }
 
-        // Pass 2: definitions become Rust items; other forms run from __cljd_main.
+        // Pass 2: definitions become Rust items; other forms run from __clj_main.
         let mut items = String::new();
         let mut main_stmts: Vec<String> = Vec::new();
         for f in forms {
@@ -161,16 +161,16 @@ impl Compiler {
         }
 
         let mut out = items;
-        out.push_str("\nfn __cljd_main() {\n");
+        out.push_str("\nfn __clj_main() {\n");
         for s in &main_stmts {
             out.push_str("    ");
             out.push_str(s);
             out.push('\n');
         }
         out.push_str(if self.repl {
-            "}\n\nfn main() {\n    run_repl_main(__cljd_main);\n}\n"
+            "}\n\nfn main() {\n    run_repl_main(__clj_main);\n}\n"
         } else {
-            "}\n\nfn main() {\n    run_main(__cljd_main);\n}\n"
+            "}\n\nfn main() {\n    run_main(__clj_main);\n}\n"
         });
         Ok(out)
     }
@@ -243,7 +243,7 @@ impl Compiler {
         };
         let code = self.expr(&value, &Env::default())?;
         let code = if self.repl {
-            format!("cljd_repl_global({name:?}, || {code})")
+            format!("clj_repl_global({name:?}, || {code})")
         } else {
             code
         };
@@ -389,7 +389,7 @@ impl Compiler {
 
     fn located(&self, f: &Form, code: String) -> String {
         if self.mapped {
-            format!("\n/*@cljd:{}:{}*/{code}\n/*@cljd:end*/", f.line, f.column)
+            format!("\n/*@clj:{}:{}*/{code}\n/*@clj:end*/", f.line, f.column)
         } else {
             code
         }

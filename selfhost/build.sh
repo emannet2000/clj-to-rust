@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Bootstrap the self-hosted transpiler.
 #
-#   stage0 = the hand-written Rust compiler (../target/release/cljd2rust)
-#   stage1 = stage0 compiles selfhost/cljd2rust.clj
+#   stage0 = the hand-written Rust compiler (../target/release/clj2rust)
+#   stage1 = stage0 compiles selfhost/clj2rust.clj
 #   stage2 = stage1 compiles the same source
 #   stage3 = stage2 compiles the same source
 #
@@ -12,24 +12,24 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 
-BOOT="${BOOT:-$HERE/../target/release/cljd2rust}"
+BOOT="${BOOT:-$HERE/../target/release/clj2rust}"
 [ -x "$BOOT" ] || { echo "missing stage0 compiler: $BOOT" >&2; exit 1; }
 
 python3 gen.py "$BOOT"
 
 cat header.clj runtime_text.clj rt_fns.clj reader.clj compiler.clj main.clj \
-  > cljd2rust.clj
+  > clj2rust.clj
 
 echo "== stage0 -> stage1 =="
-"$BOOT" cljd2rust.clj -o stage1.rs
+"$BOOT" clj2rust.clj -o stage1.rs
 rustc --edition 2021 -O -o stage1 stage1.rs
 
 echo "== stage1 -> stage2 =="
-./stage1 cljd2rust.clj -o stage2.rs
+./stage1 clj2rust.clj -o stage2.rs
 rustc --edition 2021 -O -o stage2 stage2.rs
 
 echo "== stage2 -> stage3 =="
-./stage2 cljd2rust.clj -o stage3.rs
+./stage2 clj2rust.clj -o stage3.rs
 
 if ! cmp -s stage2.rs stage3.rs; then
   echo "NOT A FIXED POINT: stage2.rs differs from stage3.rs" >&2
@@ -52,10 +52,10 @@ fi
 
 # These examples exercise features supported by the self-hosted compiler.
 echo "== self-hosted compiler on supported examples =="
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/cljd2rust-selfhost.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/clj2rust-selfhost.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 for name in hello features macros more collections core_more effects errors functions protocols spec regex sorted multi macros2 exceptions interop concurrency spec2; do
-  ./stage2 "$HERE/../examples/$name.cljd" -o "$tmp/$name.rs"
+  ./stage2 "$HERE/../examples/$name.clj" -o "$tmp/$name.rs"
   rustc --edition 2021 -o "$tmp/$name" "$tmp/$name.rs"
   timeout 60 "$tmp/$name" >"$tmp/$name.out"
   diff -u "$HERE/../examples/$name.expected" "$tmp/$name.out"

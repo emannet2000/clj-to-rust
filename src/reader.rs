@@ -1,4 +1,4 @@
-//! Reader: ClojureDart source text -> forms with line numbers.
+//! Reader: Clojure source text -> forms with line numbers.
 
 #[derive(Clone, Debug)]
 pub struct Form {

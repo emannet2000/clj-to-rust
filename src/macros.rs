@@ -156,7 +156,7 @@ fn lookup(name: &str, env: &Env) -> R<V> {
     let core = match name.split_once('/') {
         Some((ns, n)) => {
             let prefix = match ns {
-                "str" | "clojure.string" | "cljd.string" => "str_",
+                "str" | "clojure.string" => "str_",
                 "math" => "math_",
                 _ => return Err(format!("unable to resolve symbol '{}'", name)),
             };
@@ -843,9 +843,7 @@ impl Linker {
         for r in reqs {
             let Some((path, forms)) = link::find_namespace(&r.lib, &self.roots)? else { continue };
             let forms = link::resolve_keywords(&forms).map_err(|e| format!("{}: {}", path.display(), e))?;
-            if !link::is_macro_only(&path) {
-                self.link(&r.lib, &path, &forms)?;
-            }
+            self.link(&r.lib, &path, &forms)?;
             // The library's macros, usable as name and alias/name.
             register(&forms, r.alias.as_deref())?;
         }

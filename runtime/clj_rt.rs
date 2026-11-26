@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// cljd2rust runtime. This file is embedded verbatim at the top of every
+// clj2rust runtime. This file is embedded verbatim at the top of every
 // generated program, so it must not refer to anything outside itself.
 // Functions named c_*, str_* and math_* are the callable core library; the
 // transpiler discovers them by scanning this file (see build.rs).
@@ -2045,7 +2045,7 @@ pub fn str_split_lines(a: &[V]) -> V {
     vecv(disp(&a[0]).lines().map(s).collect())
 }
 
-// ---- dart:math ------------------------------------------------------------
+// ---- Math functions ------------------------------------------------------------
 
 pub fn math_sqrt(a: &[V]) -> V {
     V::Float(num(&a[0]).sqrt())
@@ -2648,11 +2648,11 @@ pub fn str_last_index_of(a: &[V]) -> V {
 // ---- entry point helpers --------------------------------------------------
 
 pub fn run_main(body: fn()) {
-    cljd_run_main(body, false);
+    clj_run_main(body, false);
 }
 
 pub fn run_repl_main(body: fn()) {
-    cljd_run_main(body, true);
+    clj_run_main(body, true);
 }
 
 // Thrown Clojure values unwind as panics; only real panics are reported.
@@ -2664,7 +2664,7 @@ pub fn quiet_clj_panics() {
     }));
 }
 
-fn cljd_run_main(body: fn(), repl: bool) {
+fn clj_run_main(body: fn(), repl: bool) {
     quiet_clj_panics();
     if let Err(p) = panic::catch_unwind(AssertUnwindSafe(|| {
         body();
@@ -2673,8 +2673,8 @@ fn cljd_run_main(body: fn(), repl: bool) {
         if p.is::<CljThrow>() {
             let _ = std::io::stdout().flush();
             eprintln!("Uncaught exception: {}", disp(&take_ex()));
-            if repl && std::env::var_os("CLJD2RUST_REPL_REDEFINE").is_none() {
-                cljd_commit_repl_state();
+            if repl && std::env::var_os("CLJ2RUST_REPL_REDEFINE").is_none() {
+                clj_commit_repl_state();
             }
             std::process::exit(1);
         }
@@ -2682,13 +2682,13 @@ fn cljd_run_main(body: fn(), repl: bool) {
     }
     let _ = std::io::stdout().flush();
     if repl {
-        cljd_commit_repl_state();
+        clj_commit_repl_state();
     }
 }
 
-fn cljd_commit_repl_state() {
-    if let Err(error) = cljd_save_repl_state() {
-        eprintln!("cljd2rust: could not save REPL state: {error}");
+fn clj_commit_repl_state() {
+    if let Err(error) = clj_save_repl_state() {
+        eprintln!("clj2rust: could not save REPL state: {error}");
         std::process::exit(1);
     }
 }
@@ -2701,7 +2701,7 @@ impl ReplDirectory {
     fn create() -> std::io::Result<Self> {
         for attempt in 0..100 {
             let path = std::env::temp_dir().join(format!(
-                "cljd2rust-repl-{}-{attempt}", std::process::id()
+                "clj2rust-repl-{}-{attempt}", std::process::id()
             ));
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
@@ -2756,7 +2756,7 @@ fn repl_error_location(error: &str, origins: &[(usize, usize)]) -> String {
     }
 }
 
-pub fn cljd_repl(
+pub fn clj_repl(
     read: impl Fn(&str) -> Result<Vec<(String, String, String)>, String>,
     compile: impl Fn(&str) -> Result<String, String>,
 ) -> Result<(), String> {
@@ -2777,7 +2777,7 @@ pub fn cljd_repl(
     let mut pending_line = 1;
 
     if interactive {
-        println!("cljd2rust REPL (:help for commands)");
+        println!("clj2rust REPL (:help for commands)");
     }
     loop {
         if interactive {
@@ -2822,7 +2822,7 @@ pub fn cljd_repl(
                 continue;
             }
             Err(error) => {
-                eprintln!("cljd2rust: {error}");
+                eprintln!("clj2rust: {error}");
                 pending.clear();
                 incomplete = None;
                 continue;
@@ -2880,19 +2880,19 @@ pub fn cljd_repl(
             let program = match compile(&source) {
                 Ok(program) => program,
                 Err(error) => {
-                    eprintln!("cljd2rust: {}", repl_error_location(&error, &origins));
+                    eprintln!("clj2rust: {}", repl_error_location(&error, &origins));
                     continue;
                 }
             };
             std::fs::write(&rust, &program).map_err(|e| e.to_string())?;
-            if !cljd_rustc(&rust, &exe, "<repl>", &source, &program, &origins)? {
+            if !clj_rustc(&rust, &exe, "<repl>", &source, &program, &origins)? {
                 continue;
             }
             let mut child = Command::new(&exe);
-            child.env("CLJD2RUST_REPL_STATE", &state);
-            child.env_remove("CLJD2RUST_REPL_REDEFINE");
+            child.env("CLJ2RUST_REPL_STATE", &state);
+            child.env_remove("CLJ2RUST_REPL_REDEFINE");
             if !name.is_empty() {
-                child.env("CLJD2RUST_REPL_REDEFINE", &name);
+                child.env("CLJ2RUST_REPL_REDEFINE", &name);
             }
             let status = child
                 .stdin(Stdio::null())
@@ -2908,7 +2908,7 @@ pub fn cljd_repl(
     }
 }
 
-pub fn c_cljd_repl(args: &[V]) -> V {
+pub fn c_clj_repl(args: &[V]) -> V {
     let invoke = |callback: &V, source: &str| {
         let result = call(callback, &[s(source)]);
         let fields = items(&result);
@@ -2918,7 +2918,7 @@ pub fn c_cljd_repl(args: &[V]) -> V {
             _ => unreachable!("REPL callback must return [error value]"),
         }
     };
-    let result = cljd_repl(
+    let result = clj_repl(
         |source| {
             Ok(items(&invoke(&args[0], source)?)
                 .iter()
@@ -2938,26 +2938,26 @@ pub fn c_cljd_repl(args: &[V]) -> V {
 
 // Generated expressions carry nested location comments in mapped builds.
 #[derive(Clone, Copy)]
-struct CljdSpan {
+struct CljSpan {
     start: (usize, usize),
     end: (usize, usize),
     source: (usize, usize),
 }
 
-fn cljd_spans(program: &str) -> Vec<CljdSpan> {
+fn clj_spans(program: &str) -> Vec<CljSpan> {
     let mut open = Vec::new();
     let mut spans = Vec::new();
     for (index, text) in program.lines().enumerate() {
         let line = index + 1;
-        let Some(marker) = text.strip_prefix("/*@cljd:") else { continue };
-        let Some((location, _)) = marker.split_once("*/") else { continue };
+        let Some(marker) = text.strip_prefix("/*@clj:") else { continue };
+        let Some((location, code)) = marker.split_once("*/") else { continue };
         if location == "end" {
             if let Some((start, source)) = open.pop() {
-                spans.push(CljdSpan { start, end: (line, 1), source });
+                spans.push(CljSpan { start, end: (line, 1), source });
             }
         } else if let Some((ln, col)) = location.split_once(':') {
             if let (Ok(ln), Ok(col)) = (ln.parse(), col.parse()) {
-                open.push(((line, location.len() + 11), (ln, col)));
+                open.push(((line, text.len() - code.len() + 1), (ln, col)));
             }
         }
     }
@@ -2965,7 +2965,7 @@ fn cljd_spans(program: &str) -> Vec<CljdSpan> {
     spans
 }
 
-fn cljd_json_string(text: &str) -> String {
+fn clj_json_string(text: &str) -> String {
     let mut result = String::from("\"");
     for ch in text.chars() {
         match ch {
@@ -2979,14 +2979,14 @@ fn cljd_json_string(text: &str) -> String {
     result
 }
 
-pub fn cljd_write_rust(
+pub fn clj_write_rust(
     input: &str, source: &str, output: &str, program: &str, mapped: bool, build: bool,
 ) -> Result<(), String> {
     std::fs::write(output, program).map_err(|e| format!("{output}: {e}"))?;
     if mapped || build {
         let path = format!("{output}.map");
-        let mut map = format!("{{\"version\":1,\"source\":{},\"spans\":[\n", cljd_json_string(input));
-        for (index, span) in cljd_spans(program).iter().enumerate() {
+        let mut map = format!("{{\"version\":1,\"source\":{},\"spans\":[\n", clj_json_string(input));
+        for (index, span) in clj_spans(program).iter().enumerate() {
             if index != 0 {
                 map.push_str(",\n");
             }
@@ -3002,27 +3002,27 @@ pub fn cljd_write_rust(
     }
     if build {
         let exe = format!("{output}.bin{}", std::env::consts::EXE_SUFFIX);
-        if !cljd_rustc(std::path::Path::new(output), std::path::Path::new(&exe), input, source, program, &[])? {
+        if !clj_rustc(std::path::Path::new(output), std::path::Path::new(&exe), input, source, program, &[])? {
             return Err("rustc failed".to_string());
         }
     }
     Ok(())
 }
 
-fn cljd_rustc(
+fn clj_rustc(
     rust: &std::path::Path, exe: &std::path::Path, input: &str, source: &str, program: &str,
     origins: &[(usize, usize)],
 ) -> Result<bool, String> {
     use std::process::{Command, Stdio};
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let result = Command::new(rustc)
-        .args(["--edition=2021", "--color=never", "--crate-name", "cljd_program", "-o"])
+        .args(["--edition=2021", "--color=never", "--crate-name", "clj_program", "-o"])
         .arg(exe)
         .arg(rust)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("could not run rustc: {e}"))?;
-    let spans = cljd_spans(program);
+    let spans = clj_spans(program);
     let diagnostics = String::from_utf8_lossy(&result.stderr);
     let rust_path = rust.to_string_lossy();
     let source_lines: Vec<_> = source.lines().collect();
@@ -3052,7 +3052,7 @@ fn cljd_rustc(
 }
 
 pub fn c_write_rust(args: &[V]) -> V {
-    match cljd_write_rust(
+    match clj_write_rust(
         &pr(&args[0], false), &pr(&args[1], false), &pr(&args[2], false), &pr(&args[3], false),
         matches!(args[4], V::Bool(true)), matches!(args[5], V::Bool(true)),
     ) {
@@ -3062,10 +3062,10 @@ pub fn c_write_rust(args: &[V]) -> V {
 }
 
 // Convert the shared macro interpreter's forms to the self-hosted compiler's AST.
-fn cljd_form_value(form: &crate::reader::Form) -> V {
+fn clj_form_value(form: &crate::reader::Form) -> V {
     use crate::reader::K;
 
-    let seq = |forms: &[crate::reader::Form]| vecv(forms.iter().map(cljd_form_value).collect());
+    let seq = |forms: &[crate::reader::Form]| vecv(forms.iter().map(clj_form_value).collect());
     let (kind, value) = match &form.k {
         K::Nil => ("nil", V::Nil),
         K::Bool(v) => ("bool", V::Bool(*v)),
@@ -3080,11 +3080,11 @@ fn cljd_form_value(form: &crate::reader::Form) -> V {
         K::Set(v) => ("set", seq(v)),
         K::Map(v) => ("map", seq(v)),
         K::FnLit(v) => ("fnlit", seq(v)),
-        K::Quote(v) => ("quote", cljd_form_value(v)),
-        K::Deref(v) => ("deref", cljd_form_value(v)),
-        K::SyntaxQuote(v) => ("syntax-quote", cljd_form_value(v)),
-        K::Unquote(v) => ("unquote", cljd_form_value(v)),
-        K::UnquoteSplice(v) => ("unquote-splice", cljd_form_value(v)),
+        K::Quote(v) => ("quote", clj_form_value(v)),
+        K::Deref(v) => ("deref", clj_form_value(v)),
+        K::SyntaxQuote(v) => ("syntax-quote", clj_form_value(v)),
+        K::Unquote(v) => ("unquote", clj_form_value(v)),
+        K::UnquoteSplice(v) => ("unquote-splice", clj_form_value(v)),
     };
     mapv(vec![
         kw("k"), kw(kind), kw("v"), value,
@@ -3109,55 +3109,55 @@ pub fn c_expand_macros(args: &[V]) -> V {
         }
     }
     match crate::macros::expand_program(forms, base) {
-        Ok(forms) => vecv(forms.iter().map(cljd_form_value).collect()),
+        Ok(forms) => vecv(forms.iter().map(clj_form_value).collect()),
         Err(error) => fail(&error),
     }
 }
 
-type CljdGlobals = std::collections::BTreeMap<String, V>;
+type CljGlobals = std::collections::BTreeMap<String, V>;
 
-static CLJD_REPL_GLOBALS: Global<CljdGlobals> = Global::new(|| RefCell::new(cljd_load_repl_state()));
+static CLJ_REPL_GLOBALS: Global<CljGlobals> = Global::new(|| RefCell::new(clj_load_repl_state()));
 
-fn cljd_repl_global(name: &str, initialize: impl FnOnce() -> V) -> V {
-    if let Some(value) = CLJD_REPL_GLOBALS.with(|state| state.borrow().get(name).cloned()) {
+fn clj_repl_global(name: &str, initialize: impl FnOnce() -> V) -> V {
+    if let Some(value) = CLJ_REPL_GLOBALS.with(|state| state.borrow().get(name).cloned()) {
         return value;
     }
     let value = initialize();
-    CLJD_REPL_GLOBALS.with(|state| state.borrow_mut().insert(name.to_string(), value.clone()));
+    CLJ_REPL_GLOBALS.with(|state| state.borrow_mut().insert(name.to_string(), value.clone()));
     value
 }
 
-fn cljd_load_repl_state() -> CljdGlobals {
-    let mut globals = CljdGlobals::new();
-    if let Some(path) = std::env::var_os("CLJD2RUST_REPL_STATE") {
+fn clj_load_repl_state() -> CljGlobals {
+    let mut globals = CljGlobals::new();
+    if let Some(path) = std::env::var_os("CLJ2RUST_REPL_STATE") {
         if let Ok(data) = std::fs::read(path) {
             let mut bytes = data.as_slice();
             let mut atoms = Vec::new();
             while !bytes.is_empty() {
-                let entry = cljd_read_string(&mut bytes)
-                    .and_then(|name| cljd_read_value(&mut bytes, &mut atoms).map(|value| (name, value)));
+                let entry = clj_read_string(&mut bytes)
+                    .and_then(|name| clj_read_value(&mut bytes, &mut atoms).map(|value| (name, value)));
                 let Some((name, value)) = entry else { fail("invalid REPL state") };
                 globals.insert(name, value);
             }
         }
     }
-    if let Ok(name) = std::env::var("CLJD2RUST_REPL_REDEFINE") {
+    if let Ok(name) = std::env::var("CLJ2RUST_REPL_REDEFINE") {
         globals.remove(&name);
     }
     globals
 }
 
-fn cljd_save_repl_state() -> std::io::Result<()> {
-    let Some(path) = std::env::var_os("CLJD2RUST_REPL_STATE") else { return Ok(()) };
+fn clj_save_repl_state() -> std::io::Result<()> {
+    let Some(path) = std::env::var_os("CLJ2RUST_REPL_STATE") else { return Ok(()) };
     let path = std::path::PathBuf::from(path);
     let mut bytes = Vec::new();
     let mut atoms = std::collections::HashMap::new();
-    CLJD_REPL_GLOBALS.with(|state| {
+    CLJ_REPL_GLOBALS.with(|state| {
         for (name, value) in state.borrow().iter() {
             let start = bytes.len();
             let atom_count = atoms.len();
-            cljd_write_string(&mut bytes, name);
-            if !cljd_write_value(&mut bytes, &mut atoms, value) {
+            clj_write_string(&mut bytes, name);
+            if !clj_write_value(&mut bytes, &mut atoms, value) {
                 // Functions are executable code and are rebuilt from their definitions.
                 bytes.truncate(start);
                 atoms.retain(|_, index| *index < atom_count);
@@ -3169,12 +3169,12 @@ fn cljd_save_repl_state() -> std::io::Result<()> {
     std::fs::rename(temporary, path)
 }
 
-fn cljd_write_string(bytes: &mut Vec<u8>, text: &str) {
+fn clj_write_string(bytes: &mut Vec<u8>, text: &str) {
     bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
     bytes.extend_from_slice(text.as_bytes());
 }
 
-fn cljd_write_value(
+fn clj_write_value(
     bytes: &mut Vec<u8>, atoms: &mut std::collections::HashMap<*const RefCell<V>, usize>, value: &V,
 ) -> bool {
     match value {
@@ -3194,23 +3194,23 @@ fn cljd_write_value(
         }
         V::Str(text) | V::Kw(text) | V::Sym(text) => {
             bytes.push(match value { V::Str(_) => b's', V::Kw(_) => b'k', _ => b'y' });
-            cljd_write_string(bytes, text);
+            clj_write_string(bytes, text);
         }
         V::Vector(values) | V::List(values) => {
             bytes.push(match value { V::Vector(_) => b'v', _ => b'l' });
             bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
-            return values.iter().all(|value| cljd_write_value(bytes, atoms, value));
+            return values.iter().all(|value| clj_write_value(bytes, atoms, value));
         }
         V::Set(values) => {
             bytes.push(b'e');
             bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
-            return values.iter().all(|value| cljd_write_value(bytes, atoms, value));
+            return values.iter().all(|value| clj_write_value(bytes, atoms, value));
         }
         V::Map(values) => {
             bytes.push(b'm');
             bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
             return values.iter().all(|(key, value)| {
-                cljd_write_value(bytes, atoms, key) && cljd_write_value(bytes, atoms, value)
+                clj_write_value(bytes, atoms, key) && clj_write_value(bytes, atoms, value)
             });
         }
         // Lazy seqs may be infinite and objects may hold code, so both are
@@ -3224,7 +3224,7 @@ fn cljd_write_value(
             } else {
                 atoms.insert(ptr, atoms.len());
                 bytes.push(b'a');
-                return cljd_write_value(bytes, atoms, &atom.borrow());
+                return clj_write_value(bytes, atoms, &atom.borrow());
             }
         }
         V::Fn(_) => return false,
@@ -3232,37 +3232,37 @@ fn cljd_write_value(
     true
 }
 
-fn cljd_read_word(bytes: &mut &[u8]) -> Option<[u8; 8]> {
+fn clj_read_word(bytes: &mut &[u8]) -> Option<[u8; 8]> {
     let (word, rest) = bytes.split_at_checked(8)?;
     *bytes = rest;
     word.try_into().ok()
 }
 
-fn cljd_read_string(bytes: &mut &[u8]) -> Option<String> {
-    let length = usize::try_from(u64::from_le_bytes(cljd_read_word(bytes)?)).ok()?;
+fn clj_read_string(bytes: &mut &[u8]) -> Option<String> {
+    let length = usize::try_from(u64::from_le_bytes(clj_read_word(bytes)?)).ok()?;
     let (text, rest) = bytes.split_at_checked(length)?;
     *bytes = rest;
     std::str::from_utf8(text).ok().map(str::to_owned)
 }
 
-fn cljd_read_value(bytes: &mut &[u8], atoms: &mut Vec<Rc<RefCell<V>>>) -> Option<V> {
+fn clj_read_value(bytes: &mut &[u8], atoms: &mut Vec<Rc<RefCell<V>>>) -> Option<V> {
     let (&tag, rest) = bytes.split_first()?;
     *bytes = rest;
     Some(match tag {
         b'n' => V::Nil,
         b't' => V::Bool(true),
         b'f' => V::Bool(false),
-        b'i' => V::Int(i64::from_le_bytes(cljd_read_word(bytes)?)),
-        b'd' => V::Float(f64::from_le_bytes(cljd_read_word(bytes)?)),
-        b'c' => V::Char(char::from_u32(u32::try_from(u64::from_le_bytes(cljd_read_word(bytes)?)).ok()?)?),
-        b's' => s(&cljd_read_string(bytes)?),
-        b'k' => kw(&cljd_read_string(bytes)?),
-        b'y' => sym(&cljd_read_string(bytes)?),
+        b'i' => V::Int(i64::from_le_bytes(clj_read_word(bytes)?)),
+        b'd' => V::Float(f64::from_le_bytes(clj_read_word(bytes)?)),
+        b'c' => V::Char(char::from_u32(u32::try_from(u64::from_le_bytes(clj_read_word(bytes)?)).ok()?)?),
+        b's' => s(&clj_read_string(bytes)?),
+        b'k' => kw(&clj_read_string(bytes)?),
+        b'y' => sym(&clj_read_string(bytes)?),
         b'v' | b'l' | b'e' | b'm' => {
-            let length = usize::try_from(u64::from_le_bytes(cljd_read_word(bytes)?)).ok()?;
+            let length = usize::try_from(u64::from_le_bytes(clj_read_word(bytes)?)).ok()?;
             let length = if tag == b'm' { length.checked_mul(2)? } else { length };
             if length > bytes.len() { return None; }
-            let values = (0..length).map(|_| cljd_read_value(bytes, atoms)).collect::<Option<Vec<_>>>()?;
+            let values = (0..length).map(|_| clj_read_value(bytes, atoms)).collect::<Option<Vec<_>>>()?;
             match tag {
                 b'v' => vecv(values),
                 b'l' => listv(values),
@@ -3273,11 +3273,11 @@ fn cljd_read_value(bytes: &mut &[u8], atoms: &mut Vec<Rc<RefCell<V>>>) -> Option
         b'a' => {
             let atom = Rc::new(RefCell::new(V::Nil));
             atoms.push(atom.clone());
-            *atom.borrow_mut() = cljd_read_value(bytes, atoms)?;
+            *atom.borrow_mut() = clj_read_value(bytes, atoms)?;
             V::Atom(atom)
         }
         b'r' => {
-            let index = usize::try_from(u64::from_le_bytes(cljd_read_word(bytes)?)).ok()?;
+            let index = usize::try_from(u64::from_le_bytes(clj_read_word(bytes)?)).ok()?;
             V::Atom(atoms.get(index)?.clone())
         }
         _ => return None,
@@ -4065,22 +4065,8 @@ pub fn c_rt_new(a: &[V]) -> V {
     let class = disp(&a[0]);
     let args = &a[1..];
     match class.as_str() {
-        "Uri" => {
-            let opts = mapv(args.to_vec());
-            let get = |k: &str| disp(&c_get(&[opts.clone(), kw(k)]));
-            let mut out = String::new();
-            let scheme = get("scheme");
-            if !scheme.is_empty() {
-                out.push_str(&scheme);
-                out.push_str("://");
-            }
-            out.push_str(&get("host"));
-            out.push_str(&get("path"));
-            s(&out)
-        }
         "StringBuffer" | "StringBuilder" => c_atom(&[s(&args.iter().map(disp).collect::<String>())]),
-        "File" => obj(ObjKind::Type, "File", vec![(kw("path"), args[0].clone())], Vec::new(), Vec::new()),
-        "Date" | "DateTime" => {
+        "Date" => {
             let ms = args.first().map_or_else(now_millis, to_i64);
             date(&class, ms)
         }
@@ -4101,13 +4087,7 @@ pub fn c_rt_new(a: &[V]) -> V {
             c_atom(&[if class == "TreeSet" { c_sorted_set(&xs) } else { setv(xs) }])
         }
         "Object" => obj(ObjKind::Type, "Object", Vec::new(), Vec::new(), Vec::new()),
-        "RegExp" | "Pattern" => c_re_pattern(args),
-        "Duration" => {
-            let opts = mapv(args.to_vec());
-            let get = |k: &str| match c_get(&[opts.clone(), kw(k)]) { V::Nil => 0, v => to_i64(&v) };
-            let ms = get("milliseconds") + 1000 * (get("seconds") + 60 * (get("minutes") + 60 * (get("hours") + 24 * get("days"))));
-            obj(ObjKind::Type, "Duration", vec![(kw("ms"), V::Int(ms))], Vec::new(), Vec::new())
-        }
+        "Pattern" => c_re_pattern(args),
         _ => exception(
             &class,
             args.first().cloned().unwrap_or(V::Nil),
@@ -4167,7 +4147,7 @@ fn random_next(o: &Obj) -> u64 {
     x
 }
 
-// Methods of the emulated classes (Date, Random, Duration, ...).
+// Methods of the emulated classes (Date, Instant, Random, ...).
 fn class_method(o: &Obj, method: &str, args: &[V]) -> Option<V> {
     let ms = || to_i64(&obj_field(o, "ms"));
     let arg_ms = |i: usize| match args.get(i) {
@@ -4176,18 +4156,13 @@ fn class_method(o: &Obj, method: &str, args: &[V]) -> Option<V> {
         None => 0,
     };
     Some(match (&*o.class, method) {
-        ("Date" | "DateTime", "getTime" | "millisecondsSinceEpoch") => V::Int(ms()),
-        ("Date" | "DateTime", "toString" | "toIso8601String" | "toInstant") => s(&iso_date(ms())),
-        ("Date" | "DateTime", "before" | "isBefore") => V::Bool(ms() < arg_ms(0)),
-        ("Date" | "DateTime", "after" | "isAfter") => V::Bool(ms() > arg_ms(0)),
-        ("Date" | "DateTime", "compareTo") => V::Int((ms() - arg_ms(0)).signum()),
-        ("Date" | "DateTime", "equals") => V::Bool(ms() == arg_ms(0)),
-        ("DateTime", "add") => date("DateTime", ms() + arg_ms(0)),
-        ("DateTime", "subtract") => date("DateTime", ms() - arg_ms(0)),
-        ("DateTime", "difference") => {
-            obj(ObjKind::Type, "Duration", vec![(kw("ms"), V::Int(ms() - arg_ms(0)))], Vec::new(), Vec::new())
-        }
-        ("Date" | "DateTime", m) if matches!(m, "year" | "month" | "day" | "hour" | "minute" | "second" | "millisecond" | "getYear") => {
+        ("Date" | "Instant", "getTime") => V::Int(ms()),
+        ("Date" | "Instant", "toString" | "toInstant") => s(&iso_date(ms())),
+        ("Date" | "Instant", "before" | "isBefore") => V::Bool(ms() < arg_ms(0)),
+        ("Date" | "Instant", "after" | "isAfter") => V::Bool(ms() > arg_ms(0)),
+        ("Date" | "Instant", "compareTo") => V::Int((ms() - arg_ms(0)).signum()),
+        ("Date" | "Instant", "equals") => V::Bool(ms() == arg_ms(0)),
+        ("Date" | "Instant", m) if matches!(m, "year" | "month" | "day" | "hour" | "minute" | "second" | "millisecond" | "getYear") => {
             let (y, mo, d, h, mi, sec, milli) = civil(ms());
             V::Int(match m {
                 "year" => y,
@@ -4200,11 +4175,6 @@ fn class_method(o: &Obj, method: &str, args: &[V]) -> Option<V> {
                 _ => milli,
             })
         }
-        ("Duration", "inMilliseconds" | "toMillis") => V::Int(ms()),
-        ("Duration", "inSeconds" | "getSeconds" | "toSeconds") => V::Int(ms() / 1000),
-        ("Duration", "inMinutes" | "toMinutes") => V::Int(ms() / 60_000),
-        ("Duration", "inHours" | "toHours") => V::Int(ms() / 3_600_000),
-        ("Duration", "inDays" | "toDays") => V::Int(ms() / 86_400_000),
         ("Random", "nextInt") => match args.first() {
             Some(n) => V::Int((random_next(o) % to_i64(n).max(1) as u64) as i64),
             None => V::Int(random_next(o) as i32 as i64),
@@ -4214,7 +4184,7 @@ fn class_method(o: &Obj, method: &str, args: &[V]) -> Option<V> {
         ("Random", "nextBool" | "nextBoolean") => V::Bool(random_next(o) & 1 == 1),
         ("Object", "toString") => s(&format!("java.lang.Object@{:x}", o as *const Obj as usize & 0xffffff)),
         (_, "hashCode") => V::Int(o as *const Obj as usize as i64 & 0x7fff_ffff),
-        (_, "getClass" | "runtimeType") => s(&o.class),
+        (_, "getClass") => s(&o.class),
         _ => return None,
     })
 }
@@ -4311,7 +4281,7 @@ pub fn c_format(a: &[V]) -> V {
     s(&java_format(&disp(&a[0]), &a[1..]))
 }
 
-// (rt-static-field "Math/PI"), (rt-static-field "io/FileMode.write")
+// (rt-static-field "Math/PI")
 pub fn c_rt_static_field(a: &[V]) -> V {
     let name = disp(&a[0]);
     let member = name.split_once('/').map_or(name.as_str(), |(_, m)| m);
@@ -4334,74 +4304,19 @@ pub fn c_rt_static_field(a: &[V]) -> V {
     }
 }
 
-fn file_path(target: &V) -> String {
-    match target {
-        V::Obj(o) => disp(&obj_field(o, "path")),
-        other => disp(other),
-    }
-}
-
-// dart:io File and RandomAccessFile methods.
-fn file_method(method: &str, target: &V, args: &[V]) -> Option<V> {
-    let V::Obj(o) = target else { return None };
-    let path = file_path(target);
-    let io = |r: std::io::Result<()>| {
-        if let Err(e) = r {
-            fail(&format!("{}: {}", path, e));
-        }
-    };
-    Some(match (&*o.class, method) {
-        ("File", "openSync") => {
-            let opts = mapv(args.to_vec());
-            let mode = disp(&c_get(&[opts, kw("mode")]));
-            if mode.ends_with("write") || mode.ends_with("writeOnly") {
-                io(std::fs::write(&path, ""));
-            }
-            obj(ObjKind::Type, "RandomAccessFile", vec![(kw("path"), s(&path))], Vec::new(), Vec::new())
-        }
-        ("File", "readAsStringSync") => c_slurp(&[s(&path)]),
-        ("File", "writeAsStringSync") => {
-            io(std::fs::write(&path, disp(&args[0])));
-            target.clone()
-        }
-        ("File", "existsSync") => V::Bool(std::path::Path::new(&path).exists()),
-        ("File", "lengthSync") => match std::fs::metadata(&path) {
-            Ok(m) => V::Int(m.len() as i64),
-            Err(e) => fail(&format!("{}: {}", path, e)),
-        },
-        ("File", "deleteSync") => {
-            io(std::fs::remove_file(&path));
-            V::Nil
-        }
-        ("RandomAccessFile", "writeStringSync") => {
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(&path)
-                .unwrap_or_else(|e| fail(&format!("{}: {}", path, e)));
-            io(f.write_all(disp(&args[0]).as_bytes()));
-            target.clone()
-        }
-        (_, "close" | "closeSync") => V::Nil,
-        _ => return None,
-    })
-}
-
-// (rt-static "List/generate" args...)
+// (rt-static "Math/sqrt" args...)
 pub fn c_rt_static(a: &[V]) -> V {
     let name = disp(&a[0]);
     let args = &a[1..];
     match name.as_str() {
-        "List/generate" => vecv((0..to_i64(&args[0])).map(|i| call(&args[1], &[V::Int(i)])).collect()),
-        "List/filled" => vecv((0..to_i64(&args[0])).map(|_| args[1].clone()).collect()),
         "Math/sqrt" | "math/sqrt" => math_sqrt(args),
         "Math/pow" => math_pow(args),
         "Math/abs" => c_abs(args),
         "Math/floor" => V::Float(num(&args[0]).floor()),
         "Math/ceil" => V::Float(num(&args[0]).ceil()),
         "Math/round" => V::Int(num(&args[0]).round() as i64),
-        "Integer/parseInt" | "Long/parseLong" | "int/parse" => c_parse_long(args),
-        "Double/parseDouble" | "double/parse" => c_parse_double(args),
+        "Integer/parseInt" | "Long/parseLong" => c_parse_long(args),
+        "Double/parseDouble" => c_parse_double(args),
         "String/valueOf" | "Integer/toString" | "Long/toString" | "Double/toString" => match args.get(1) {
             Some(radix) => s(&to_radix(to_i64(&args[0]), to_i64(radix) as u32)),
             None => s(&disp(&args[0])),
@@ -4457,9 +4372,9 @@ pub fn c_rt_static(a: &[V]) -> V {
             std::thread::sleep(std::time::Duration::from_millis(to_i64(&args[0]).max(0) as u64));
             V::Nil
         }
-        "DateTime/now" | "Instant/now" => date("DateTime", now_millis()),
-        "DateTime/fromMillisecondsSinceEpoch" | "Instant/ofEpochMilli" => date("DateTime", to_i64(&args[0])),
-        "DateTime/parse" | "Instant/parse" => date("DateTime", parse_iso(&disp(&args[0]))),
+        "Instant/now" => date("Instant", now_millis()),
+        "Instant/ofEpochMilli" => date("Instant", to_i64(&args[0])),
+        "Instant/parse" => date("Instant", parse_iso(&disp(&args[0]))),
         "UUID/randomUUID" => {
             let a = now_nanos() as u64 ^ (c_rand(&[]).to_bits_hash());
             let b = a.rotate_left(29) ^ 0x9E37_79B9_7F4A_7C15;
@@ -4558,10 +4473,7 @@ pub fn c_rt_invoke(a: &[V]) -> V {
         }
         return c_get(&[target.clone(), kw(field)]);
     }
-    if let Some(r) = file_method(&method, target, args) {
-        return r;
-    }
-    if method == "close" || method == "closeSync" {
+    if method == "close" {
         return V::Nil;
     }
     if let V::Obj(o) = target {
@@ -4597,7 +4509,6 @@ pub fn c_rt_invoke(a: &[V]) -> V {
         ("toLowerCase", V::Str(_)) => str_lower_case(&[target.clone()]),
         ("length", V::Str(st)) => V::Int(st.chars().count() as i64),
         ("isEmpty", _) => c_empty_Q(&[target.clone()]),
-        ("isNotEmpty", _) => V::Bool(!truthy(&c_empty_Q(&[target.clone()]))),
         ("contains" | "includes", V::Str(_)) => str_includes_Q(&[target.clone(), arg(0)]),
         ("startsWith", V::Str(_)) => str_starts_with_Q(&[target.clone(), arg(0)]),
         ("endsWith", V::Str(_)) => str_ends_with_Q(&[target.clone(), arg(0)]),
@@ -4622,7 +4533,7 @@ pub fn c_rt_invoke(a: &[V]) -> V {
         }
         ("matches", V::Str(_)) => V::Bool(!matches!(c_re_matches(&[c_re_pattern(&[arg(0)]), target.clone()]), V::Nil)),
         ("charAt", V::Str(st)) => st.chars().nth(to_i64(&arg(0)) as usize).map_or_else(|| fail("String index out of range"), V::Char),
-        ("codeUnitAt" | "codePointAt", V::Str(st)) => {
+        ("codePointAt", V::Str(st)) => {
             st.chars().nth(to_i64(&arg(0)) as usize).map_or_else(|| fail("String index out of range"), |c| V::Int(c as i64))
         }
         ("lastIndexOf", V::Str(st)) => {
@@ -4632,34 +4543,26 @@ pub fn c_rt_invoke(a: &[V]) -> V {
                 None => V::Int(-1),
             }
         }
-        ("padLeft" | "padRight", V::Str(st)) => {
-            let w = to_i64(&arg(0)).max(0) as usize;
-            let fill = if args.len() > 1 { disp(&arg(1)) } else { " ".to_string() };
-            let n = st.chars().count();
-            let pad = fill.repeat(w.saturating_sub(n));
-            s(&if method == "padLeft" { format!("{}{}", pad, st) } else { format!("{}{}", st, pad) })
-        }
-        ("trimLeft" | "stripLeading", V::Str(_)) => str_triml(&[target.clone()]),
-        ("trimRight" | "stripTrailing", V::Str(_)) => str_trimr(&[target.clone()]),
+        ("stripLeading", V::Str(_)) => str_triml(&[target.clone()]),
+        ("stripTrailing", V::Str(_)) => str_trimr(&[target.clone()]),
         ("strip", V::Str(_)) => str_trim(&[target.clone()]),
         ("isBlank", V::Str(_)) => str_blank_Q(&[target.clone()]),
         ("repeat", V::Str(st)) => s(&st.repeat(to_i64(&arg(0)).max(0) as usize)),
         ("concat", V::Str(st)) => s(&format!("{}{}", st, disp(&arg(0)))),
         ("equalsIgnoreCase", V::Str(st)) => V::Bool(st.to_lowercase() == disp(&arg(0)).to_lowercase()),
         ("toCharArray" | "split('')", V::Str(st)) => vecv(st.chars().map(V::Char).collect()),
-        ("chars" | "codeUnits" | "runes", V::Str(st)) => vecv(st.chars().map(|c| V::Int(c as i64)).collect()),
+        ("chars", V::Str(st)) => vecv(st.chars().map(|c| V::Int(c as i64)).collect()),
         ("compareTo", _) => c_compare(&[target.clone(), arg(0)]),
         ("equals", _) => V::Bool(eq(target, &arg(0))),
         ("hashCode", _) => c_hash(&[target.clone()]),
-        ("getClass" | "runtimeType", _) => c_type(&[target.clone()]),
+        ("getClass", _) => c_type(&[target.clone()]),
         ("intValue" | "longValue", _) => V::Int(to_i64(target)),
         ("doubleValue" | "floatValue", _) => V::Float(num(target)),
         ("isNaN", _) => V::Bool(num(target).is_nan()),
         ("isInfinite", _) => V::Bool(num(target).is_infinite()),
-        ("toStringAsFixed", _) => s(&format!("{:.*}", to_i64(&arg(0)).max(0) as usize, num(target))),
         ("size", _) => c_count(&[target.clone()]),
-        ("get", V::Atom(c)) | ("elementAt", V::Atom(c)) => c_get(&[c.borrow().clone(), arg(0)]),
-        ("get" | "elementAt", _) => c_get(&[target.clone(), arg(0)]),
+        ("get", V::Atom(c)) => c_get(&[c.borrow().clone(), arg(0)]),
+        ("get", _) => c_get(&[target.clone(), arg(0)]),
         ("containsKey", V::Atom(c)) => c_contains_Q(&[c.borrow().clone(), arg(0)]),
         ("containsKey", _) => c_contains_Q(&[target.clone(), arg(0)]),
         ("contains", V::Atom(c)) => {
@@ -4739,21 +4642,17 @@ pub fn c_rt_invoke(a: &[V]) -> V {
             target.clone()
         }
         ("length", _) => c_count(&[target.clone()]),
-        ("map", _) => listv(items(target).into_iter().map(|x| call(&arg(0), &[x])).collect()),
-        ("where" | "filter", _) => c_filter(&[arg(0), target.clone()]),
+        ("filter", _) => c_filter(&[arg(0), target.clone()]),
         ("forEach", _) => {
             for x in items(target) {
                 call(&arg(0), &[x]);
             }
             V::Nil
         }
-        ("toList", _) => vecv(items(target)),
-        ("toSet", _) => setv(items(target)),
         ("join", _) => str_join(&[if args.is_empty() { s("") } else { arg(0) }, target.clone()]),
         ("contains", _) => V::Bool(items(target).iter().any(|x| eq(x, &arg(0)))),
         ("first", _) => c_first(&[target.clone()]),
         ("last", _) => c_last(&[target.clone()]),
-        ("reversed", _) => c_reverse(&[target.clone()]),
         ("add" | "append", V::Atom(c)) => {
             let old = c.borrow().clone();
             let new = match &old {
@@ -4763,13 +4662,10 @@ pub fn c_rt_invoke(a: &[V]) -> V {
             *c.borrow_mut() = new;
             target.clone()
         }
-        ("write", V::Atom(_)) => c_rt_invoke(&[s("add"), target.clone(), arg(0)]),
         ("abs", _) => c_abs(&[target.clone()]),
         ("floor", _) => V::Int(num(target).floor() as i64),
         ("ceil", _) => V::Int(num(target).ceil() as i64),
         ("round", _) => V::Int(num(target).round() as i64),
-        ("toInt", _) => V::Int(to_i64(target)),
-        ("toDouble", _) => V::Float(num(target)),
         _ => fail(&format!("interop method '.{}' is not supported", method)),
     }
 }
@@ -5126,17 +5022,8 @@ pub fn c_send_via(a: &[V]) -> V {
     c_send(&a[1..])
 }
 
-// (await agent...) waits until the agents' queues are drained. Given
-// anything else, it is ClojureDart's (await x): the value of a future or
-// promise, or x itself.
+// (await agent...) waits until the agents' queues are drained.
 pub fn c_await(a: &[V]) -> V {
-    if !a.iter().any(|x| matches!(x, V::Obj(o) if o.kind == ObjKind::Agent)) {
-        return match a.first() {
-            Some(V::Obj(o)) if o.kind == ObjKind::Future => deref_pending(o, &a[..1]),
-            Some(x) => x.clone(),
-            None => V::Nil,
-        };
-    }
     for ag in a {
         let (_, queue, _) = agent_cells(ag);
         let mut pause = 1u64;
@@ -5151,12 +5038,6 @@ pub fn c_await(a: &[V]) -> V {
 pub fn c_await_for(a: &[V]) -> V {
     c_await(&a[1..]);
     V::Bool(true)
-}
-
-// ClojureDart's (agent-await a): waits for the agent's actions; its value.
-pub fn c_agent_await(a: &[V]) -> V {
-    c_await(a);
-    c_deref(&a[..1])
 }
 
 pub fn c_agent_error(a: &[V]) -> V {
@@ -5633,7 +5514,7 @@ pub fn c_alength(a: &[V]) -> V {
 }
 
 // ---- regular expressions ----------------------------------------------------
-// A backtracking engine for the common Java/Dart regex syntax: literals,
+// A backtracking engine for the common Java-style regex syntax: literals,
 // escapes (\d \w \s \b and their negations, \n \t \r, \1 back references),
 // classes [a-z] [^...], `.`, anchors ^ $, groups (...) (?:...), alternation
 // a|b, the quantifiers * + ? {n} {n,} {n,m} with lazy forms (*? and so on),
@@ -6504,6 +6385,7 @@ fn spec_conform_value(spec: &V, x: &V) -> V {
         Some("pred") => {
             if truthy(&call(&sf(&spec, "fn"), &[x.clone()])) { x.clone() } else { spec_invalid() }
         }
+        Some("conformer") => call(&spec_conformer_fn(&sf(&spec, "conform")), &[x.clone()]),
         Some("and") => {
             let mut cur = x.clone();
             for p in items(&sf(&spec, "specs")) {
@@ -6966,11 +6848,17 @@ pub fn spec_def(a: &[V]) -> V {
     SPECS.with(|r| {
         let mut r = r.borrow_mut();
         match r.iter().position(|(k, _)| eq(k, &a[0])) {
+            Some(i) if matches!(a[1], V::Nil) => { r.remove(i); }
             Some(i) => r[i].1 = a[1].clone(),
+            None if matches!(a[1], V::Nil) => {}
             None => r.push((a[0].clone(), a[1].clone())),
         }
     });
     a[0].clone()
+}
+
+pub fn spec_registry(_a: &[V]) -> V {
+    SPECS.with(|r| mapv(r.borrow().iter().flat_map(|(k, v)| [k.clone(), v.clone()]).collect()))
 }
 
 pub fn spec_get_spec(a: &[V]) -> V {
@@ -6979,6 +6867,21 @@ pub fn spec_get_spec(a: &[V]) -> V {
 
 pub fn spec_spec(a: &[V]) -> V {
     spec_op("spec", vec![kw("spec"), a[0].clone()])
+}
+
+pub fn spec_conformer(a: &[V]) -> V {
+    spec_op("conformer", vec![
+        kw("conform"), a[0].clone(),
+        kw("unform"), a.get(1).cloned().unwrap_or(V::Nil),
+    ])
+}
+
+fn spec_conformer_fn(value: &V) -> V {
+    if spec_tag(value).as_deref() == Some("pred") {
+        sf(value, "fn")
+    } else {
+        value.clone()
+    }
 }
 
 pub fn spec_and(a: &[V]) -> V {
@@ -7088,7 +6991,24 @@ pub fn spec_conform(a: &[V]) -> V {
 pub fn spec_unform(a: &[V]) -> V {
     let spec = spec_resolve(&a[0]);
     match (spec_tag(&spec).as_deref(), &a[1]) {
-        (Some("or") | Some("alt"), V::Vector(kv)) if kv.len() == 2 => kv[1].clone(),
+        (Some("conformer"), value) => {
+            let f = spec_conformer_fn(&sf(&spec, "unform"));
+            if matches!(f, V::Nil) {
+                fail("No unform function for conformer");
+            }
+            call(&f, &[value.clone()])
+        }
+        (Some("spec") | Some("with-gen"), value) => spec_unform(&[sf(&spec, "spec"), value.clone()]),
+        (Some("nilable"), value) if !matches!(value, V::Nil) => {
+            spec_unform(&[sf(&spec, "spec"), value.clone()])
+        }
+        (Some("and"), value) => items(&sf(&spec, "specs")).into_iter().rev()
+            .fold(value.clone(), |v, p| spec_unform(&[p, v])),
+        (Some("or"), V::Vector(kv)) if kv.len() == 2 => items(&sf(&spec, "specs"))
+            .chunks_exact(2)
+            .find(|pair| eq(&pair[0], &kv[0]))
+            .map_or_else(|| kv[1].clone(), |pair| spec_unform(&[pair[1].clone(), kv[1].clone()])),
+        (Some("alt"), V::Vector(kv)) if kv.len() == 2 => kv[1].clone(),
         _ => a[1].clone(),
     }
 }
@@ -7117,6 +7037,13 @@ fn form_of(spec: &V) -> V {
     };
     match spec_tag(spec).as_deref() {
         Some("pred") => sf(spec, "form"),
+        Some("conformer") => {
+            let mut args = vec![one("conform")];
+            if !matches!(sf(spec, "unform"), V::Nil) {
+                args.push(one("unform"));
+            }
+            out("conformer", args)
+        }
         Some(op @ ("and" | "merge" | "tuple")) => out(op, forms("specs")),
         Some(op @ ("or" | "cat" | "alt")) => out(op, tagged("specs")),
         Some(op @ ("nilable" | "*" | "+" | "?" | "spec")) => out(op, vec![one("spec")]),

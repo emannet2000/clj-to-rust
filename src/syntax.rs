@@ -1,6 +1,6 @@
 use crate::reader::{Form, K};
 
-/// Turns a ClojureDart name into a Rust identifier fragment.
+/// Turns a Clojure name into a Rust identifier fragment.
 pub fn munge(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
