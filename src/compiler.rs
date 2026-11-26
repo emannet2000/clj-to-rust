@@ -500,16 +500,16 @@ impl Compiler {
                 None => {}
             }
             if let Some(r) = self.refers.get(name) {
-                return Ok(format!("fnv({})", r));
+                return Ok(format!("fnb({})", r));
             }
             let core = format!("c_{}", munge(name));
             if has_rt(&core) {
-                return Ok(format!("fnv({})", core));
+                return Ok(format!("fnb({})", core));
             }
             return err(f, format!("unable to resolve symbol '{}'", name));
         }
         if let Some(r) = self.qualified(name) {
-            return Ok(format!("fnv({})", r));
+            return Ok(format!("fnb({})", r));
         }
         err(f, format!("unable to resolve symbol '{}'", name))
     }

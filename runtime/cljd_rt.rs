@@ -52,6 +52,8 @@ pub enum ObjKind {
     Protocol,
     Reduced,
     Delay,
+    // The unrealized tail of an `apply` argument list (see c_apply).
+    Spread,
 }
 
 // Records, deftypes, reify instances, exceptions and other tagged values.
@@ -565,6 +567,15 @@ pub fn fnv<F: Fn(&[V]) -> V + 'static>(f: F) -> V {
     V::Fn(Rc::new(f))
 }
 
+// A runtime function used as a value: it realizes an `apply` spread tail
+// before running, since only compiled variadic arities understand one.
+pub fn fnb(f: fn(&[V]) -> V) -> V {
+    V::Fn(Rc::new(move |a: &[V]| match a.last() {
+        Some(V::Obj(o)) if o.kind == ObjKind::Spread => f(&spread_args(a)),
+        _ => f(a),
+    }))
+}
+
 // ---- predicates and conversions -------------------------------------------
 
 pub fn truthy(v: &V) -> bool {
@@ -660,10 +671,30 @@ pub fn items(v: &V) -> Vec<V> {
 
 // Clojure's `rest` on a slice: nil when nothing is left (destructuring).
 pub fn rest_seq(xs: &[V]) -> V {
-    if xs.is_empty() {
-        V::Nil
-    } else {
-        listv(xs.to_vec())
+    match xs.last() {
+        None => V::Nil,
+        Some(V::Obj(o)) if o.kind == ObjKind::Spread => {
+            let tail = obj_field(o, "tail");
+            let head = xs[..xs.len() - 1].to_vec();
+            if head.is_empty() {
+                tail
+            } else {
+                lazy_concat(vec![tail], 0, listv(head))
+            }
+        }
+        Some(_) => listv(xs.to_vec()),
+    }
+}
+
+// The argument list of a call, with an `apply` spread tail realized.
+pub fn spread_args(xs: &[V]) -> Vec<V> {
+    match xs.last() {
+        Some(V::Obj(o)) if o.kind == ObjKind::Spread => {
+            let mut out = xs[..xs.len() - 1].to_vec();
+            out.extend(realize(&obj_field(o, "tail")));
+            out
+        }
+        _ => xs.to_vec(),
     }
 }
 
@@ -1538,10 +1569,41 @@ pub fn c_concat(a: &[V]) -> V {
     listv(out)
 }
 
+// The most fixed parameters a function arity may have, as in Clojure.
+const MAX_FIXED_ARITY: usize = 20;
+
+// A lazy last argument is realized only up to one more than the largest
+// fixed arity. If it has more items, the rest is passed as a Spread marker
+// after them: no fixed arity can match that many arguments, and a variadic
+// arity's rest_seq turns the marker back into the lazy tail, so
+// (apply f (range)) works when f only takes a prefix.
 pub fn c_apply(a: &[V]) -> V {
     let mut args: Vec<V> = a[1..a.len() - 1].to_vec();
-    args.extend(items(&a[a.len() - 1]));
-    call(&a[0], &args)
+    let last = &a[a.len() - 1];
+    if is_lazy(last) {
+        let mut cur = last.clone();
+        loop {
+            if args.len() > MAX_FIXED_ARITY {
+                if seq_step(&cur).is_some() {
+                    args.push(obj(ObjKind::Spread, "Spread", vec![(kw("tail"), cur)], Vec::new(), Vec::new()));
+                }
+                break;
+            }
+            match seq_step(&cur) {
+                Some((x, rest)) => {
+                    args.push(x);
+                    cur = rest;
+                }
+                None => break,
+            }
+        }
+    } else {
+        args.extend(items(last));
+    }
+    match &a[0] {
+        V::Fn(_) => call(&a[0], &args),
+        _ => call(&a[0], &spread_args(&args)),
+    }
 }
 
 pub fn c_some(a: &[V]) -> V {

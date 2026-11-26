@@ -339,13 +339,13 @@
         :fn (str "fnv(f_" (cf-munge name) ")")
         :var (str "d_" (cf-munge name) ".with(|v| v.borrow().clone())")
         (if-let [r (get (:refers @st) name)]
-          (str "fnv(" r ")")
+          (str "fnb(" r ")")
           (let [core (str "c_" (cf-munge name))]
             (if (cf-has-rt? core)
-              (str "fnv(" core ")")
+              (str "fnb(" core ")")
               (cf-err f (str "unable to resolve symbol '" name "'")))))))
     (if-let [r (cf-qualified st name)]
-      (str "fnv(" r ")")
+      (str "fnb(" r ")")
       (cf-err f (str "unable to resolve symbol '" name "'")))))
 
 (defn cf-qualified [st name]
