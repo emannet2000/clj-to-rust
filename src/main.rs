@@ -8,6 +8,8 @@ mod desugar;
 mod macros;
 mod reader;
 mod syntax;
+#[cfg(test)]
+mod tests;
 
 /// The runtime as a module, so the macro interpreter can call the core
 /// functions at compile time. The generated program gets the same text.

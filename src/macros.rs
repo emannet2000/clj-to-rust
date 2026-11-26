@@ -90,7 +90,7 @@ fn value_to_form(v: &V, line: usize, column: usize) -> R<Form> {
         V::Sym(s) => K::Sym(s.to_string()),
         V::List(xs) => K::List(seq_to_forms(xs, line, column)?),
         V::Vector(xs) => K::Vector(seq_to_forms(xs, line, column)?),
-        V::Set(xs) => K::Set(seq_to_forms(xs, line, column)?),
+        V::Set(xs) => K::Set(seq_to_forms(&xs.iter().cloned().collect::<Vec<_>>(), line, column)?),
         V::Map(pairs) => {
             let mut out = Vec::new();
             for (k, v) in pairs.iter() {

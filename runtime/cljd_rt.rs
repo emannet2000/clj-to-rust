@@ -24,8 +24,8 @@ pub enum V {
     Sym(Rc<str>),
     Vector(Rc<Vec<V>>),
     List(Rc<Vec<V>>),
-    Map(Rc<Vec<(V, V)>>),
-    Set(Rc<Vec<V>>),
+    Map(Rc<PMap>),
+    Set(Rc<PSet>),
     Fn(Rc<dyn Fn(&[V]) -> V>),
     Atom(Rc<RefCell<V>>),
     Lazy(Rc<LazySeq>),
@@ -63,6 +63,415 @@ pub struct Obj {
     pub fields: Rc<Vec<(V, V)>>,
     pub basis: Rc<Vec<V>>,
     pub methods: Rc<Vec<(Rc<str>, V)>>,
+}
+
+// ---- persistent maps and sets ---------------------------------------------
+// A map is a hash array mapped trie (HAMT) from key to slot number, plus a
+// persistent vector of slots holding the entries in insertion order (so maps
+// print in the order keys were added). Lookups follow the trie; assoc and
+// dissoc copy one path in each structure, so they are O(log32 n) and leave
+// the original map intact. Dissoc leaves an empty slot; maps are compacted
+// when more than half of their slots are empty.
+
+// Hash consistent with `eq`: equal numbers, and sequential collections with
+// equal elements, hash alike.
+pub fn hash_key(v: &V) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match v {
+        V::Nil => 0u8.hash(&mut h),
+        V::Bool(b) => (1u8, *b).hash(&mut h),
+        V::Int(i) => (2u8, *i).hash(&mut h),
+        V::Float(f) => {
+            if f.fract() == 0.0 && f.abs() < 9.0e18 {
+                (2u8, *f as i64).hash(&mut h)
+            } else {
+                (3u8, f.to_bits()).hash(&mut h)
+            }
+        }
+        V::Char(c) => (4u8, *c).hash(&mut h),
+        V::Str(x) => (5u8, &**x).hash(&mut h),
+        V::Kw(x) => (6u8, &**x).hash(&mut h),
+        V::Sym(x) => (7u8, &**x).hash(&mut h),
+        V::Vector(xs) | V::List(xs) => {
+            8u8.hash(&mut h);
+            for x in xs.iter() {
+                hash_key(x).hash(&mut h);
+            }
+        }
+        V::Lazy(_) => {
+            8u8.hash(&mut h);
+            for x in items(v).iter() {
+                hash_key(x).hash(&mut h);
+            }
+        }
+        V::Map(m) => (9u8, unordered_hash(m.iter())).hash(&mut h),
+        V::Set(xs) => (10u8, xs.iter().fold(0u64, |acc, x| acc.wrapping_add(hash_key(x)))).hash(&mut h),
+        V::Fn(f) => (11u8, Rc::as_ptr(f) as *const u8 as usize).hash(&mut h),
+        V::Atom(a) => (12u8, Rc::as_ptr(a) as usize).hash(&mut h),
+        V::Obj(o) => match o.kind {
+            ObjKind::Record => (13u8, &*o.class, unordered_hash(o.fields.iter())).hash(&mut h),
+            _ => (14u8, Rc::as_ptr(o) as usize).hash(&mut h),
+        },
+    }
+    h.finish()
+}
+
+fn unordered_hash<'a>(entries: impl Iterator<Item = &'a (V, V)>) -> u64 {
+    entries.fold(0u64, |acc, (k, v)| {
+        acc.wrapping_add(hash_key(k).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ hash_key(v))
+    })
+}
+
+#[derive(Clone)]
+enum PNode<T> {
+    Leaf(Rc<Vec<T>>),
+    Inner(Rc<Vec<PNode<T>>>),
+}
+
+// A persistent vector: a 32-way trie of leaves, indexed by position.
+#[derive(Clone)]
+struct PVec<T> {
+    len: usize,
+    shift: u32,
+    root: PNode<T>,
+}
+
+impl<T: Clone> PVec<T> {
+    fn new() -> Self {
+        PVec { len: 0, shift: 0, root: PNode::Leaf(Rc::new(Vec::new())) }
+    }
+
+    fn get(&self, i: usize) -> &T {
+        let mut node = &self.root;
+        let mut shift = self.shift;
+        loop {
+            match node {
+                PNode::Leaf(xs) => return &xs[i & 31],
+                PNode::Inner(cs) => {
+                    node = &cs[(i >> shift) & 31];
+                    shift -= 5;
+                }
+            }
+        }
+    }
+
+    fn set(&self, i: usize, x: T) -> Self {
+        fn go<T: Clone>(node: &PNode<T>, shift: u32, i: usize, x: T) -> PNode<T> {
+            match node {
+                PNode::Leaf(xs) => {
+                    let mut v = (**xs).clone();
+                    v[i & 31] = x;
+                    PNode::Leaf(Rc::new(v))
+                }
+                PNode::Inner(cs) => {
+                    let mut v = (**cs).clone();
+                    let j = (i >> shift) & 31;
+                    v[j] = go(&cs[j], shift - 5, i, x);
+                    PNode::Inner(Rc::new(v))
+                }
+            }
+        }
+        PVec { len: self.len, shift: self.shift, root: go(&self.root, self.shift, i, x) }
+    }
+
+    fn push(&self, x: T) -> Self {
+        fn path<T: Clone>(shift: u32, x: T) -> PNode<T> {
+            if shift == 0 {
+                PNode::Leaf(Rc::new(vec![x]))
+            } else {
+                PNode::Inner(Rc::new(vec![path(shift - 5, x)]))
+            }
+        }
+        fn go<T: Clone>(node: &PNode<T>, shift: u32, i: usize, x: T) -> PNode<T> {
+            match node {
+                PNode::Leaf(xs) => {
+                    let mut v = (**xs).clone();
+                    v.push(x);
+                    PNode::Leaf(Rc::new(v))
+                }
+                PNode::Inner(cs) => {
+                    let mut v = (**cs).clone();
+                    let j = (i >> shift) & 31;
+                    if j < v.len() {
+                        v[j] = go(&cs[j], shift - 5, i, x);
+                    } else {
+                        v.push(path(shift - 5, x));
+                    }
+                    PNode::Inner(Rc::new(v))
+                }
+            }
+        }
+        if self.len == 1usize << (self.shift + 5) {
+            let root = PNode::Inner(Rc::new(vec![self.root.clone(), path(self.shift, x)]));
+            return PVec { len: self.len + 1, shift: self.shift + 5, root };
+        }
+        PVec { len: self.len + 1, shift: self.shift, root: go(&self.root, self.shift, self.len, x) }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> + '_ {
+        fn leaves<'a, T>(node: &'a PNode<T>, out: &mut Vec<&'a [T]>) {
+            match node {
+                PNode::Leaf(xs) => out.push(&xs[..]),
+                PNode::Inner(cs) => cs.iter().for_each(|c| leaves(c, out)),
+            }
+        }
+        let mut out = Vec::new();
+        leaves(&self.root, &mut out);
+        out.into_iter().flat_map(|leaf| leaf.iter())
+    }
+}
+
+#[derive(Clone)]
+enum HNode {
+    Empty,
+    Bitmap(u32, Rc<Vec<HSlot>>),
+    Collision(u64, Rc<Vec<(V, usize)>>),
+}
+
+#[derive(Clone)]
+enum HSlot {
+    Entry(u64, V, usize),
+    Node(HNode),
+}
+
+fn hbit(hash: u64, shift: u32) -> u32 {
+    1u32 << ((hash >> shift) & 31)
+}
+
+fn hfind(node: &HNode, hash: u64, shift: u32, key: &V) -> Option<usize> {
+    match node {
+        HNode::Empty => None,
+        HNode::Bitmap(bm, slots) => {
+            let bit = hbit(hash, shift);
+            if bm & bit == 0 {
+                return None;
+            }
+            match &slots[(bm & (bit - 1)).count_ones() as usize] {
+                HSlot::Entry(h, k, id) => (*h == hash && eq(k, key)).then_some(*id),
+                HSlot::Node(n) => hfind(n, hash, shift + 5, key),
+            }
+        }
+        HNode::Collision(h, es) => {
+            if *h != hash {
+                return None;
+            }
+            es.iter().find(|(k, _)| eq(k, key)).map(|(_, id)| *id)
+        }
+    }
+}
+
+// Two entries that share a slot at `shift`, as a sub-trie.
+fn hmerge(h1: u64, k1: V, id1: usize, h2: u64, k2: V, id2: usize, shift: u32) -> HNode {
+    if h1 == h2 || shift >= 64 {
+        return HNode::Collision(h1, Rc::new(vec![(k1, id1), (k2, id2)]));
+    }
+    let (b1, b2) = (hbit(h1, shift), hbit(h2, shift));
+    if b1 == b2 {
+        let sub = hmerge(h1, k1, id1, h2, k2, id2, shift + 5);
+        return HNode::Bitmap(b1, Rc::new(vec![HSlot::Node(sub)]));
+    }
+    let (e1, e2) = (HSlot::Entry(h1, k1, id1), HSlot::Entry(h2, k2, id2));
+    let slots = if b1 < b2 { vec![e1, e2] } else { vec![e2, e1] };
+    HNode::Bitmap(b1 | b2, Rc::new(slots))
+}
+
+// Inserts a key that is not in the trie.
+fn hinsert(node: &HNode, hash: u64, shift: u32, key: V, id: usize) -> HNode {
+    match node {
+        HNode::Empty => HNode::Bitmap(hbit(hash, shift), Rc::new(vec![HSlot::Entry(hash, key, id)])),
+        HNode::Bitmap(bm, slots) => {
+            let bit = hbit(hash, shift);
+            let idx = (bm & (bit - 1)).count_ones() as usize;
+            let mut v = (**slots).clone();
+            if bm & bit == 0 {
+                v.insert(idx, HSlot::Entry(hash, key, id));
+                return HNode::Bitmap(bm | bit, Rc::new(v));
+            }
+            v[idx] = match &slots[idx] {
+                HSlot::Entry(h2, k2, id2) => HSlot::Node(hmerge(*h2, k2.clone(), *id2, hash, key, id, shift + 5)),
+                HSlot::Node(n) => HSlot::Node(hinsert(n, hash, shift + 5, key, id)),
+            };
+            HNode::Bitmap(*bm, Rc::new(v))
+        }
+        HNode::Collision(h, es) => {
+            if *h == hash {
+                let mut v = (**es).clone();
+                v.push((key, id));
+                return HNode::Collision(*h, Rc::new(v));
+            }
+            let wrapped = HNode::Bitmap(hbit(*h, shift), Rc::new(vec![HSlot::Node(node.clone())]));
+            hinsert(&wrapped, hash, shift, key, id)
+        }
+    }
+}
+
+// Removes a key that is in the trie.
+fn hremove(node: &HNode, hash: u64, shift: u32, key: &V) -> HNode {
+    match node {
+        HNode::Empty => HNode::Empty,
+        HNode::Bitmap(bm, slots) => {
+            let bit = hbit(hash, shift);
+            if bm & bit == 0 {
+                return node.clone();
+            }
+            let idx = (bm & (bit - 1)).count_ones() as usize;
+            let mut v = (**slots).clone();
+            let child = match &slots[idx] {
+                HSlot::Entry(..) => HNode::Empty,
+                HSlot::Node(n) => hremove(n, hash, shift + 5, key),
+            };
+            if let HNode::Empty = child {
+                v.remove(idx);
+                if v.is_empty() {
+                    return HNode::Empty;
+                }
+                return HNode::Bitmap(bm & !bit, Rc::new(v));
+            }
+            v[idx] = HSlot::Node(child);
+            HNode::Bitmap(*bm, Rc::new(v))
+        }
+        HNode::Collision(h, es) => {
+            let v: Vec<(V, usize)> = es.iter().filter(|(k, _)| !eq(k, key)).cloned().collect();
+            if v.is_empty() { HNode::Empty } else { HNode::Collision(*h, Rc::new(v)) }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PMap {
+    index: HNode,
+    slots: PVec<Option<(V, V)>>,
+    count: usize,
+}
+
+impl PMap {
+    pub fn new() -> Self {
+        PMap { index: HNode::Empty, slots: PVec::new(), count: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn slot_of(&self, k: &V) -> Option<usize> {
+        if self.count == 0 {
+            return None;
+        }
+        hfind(&self.index, hash_key(k), 0, k)
+    }
+
+    pub fn get_entry(&self, k: &V) -> Option<&(V, V)> {
+        self.slot_of(k).and_then(|i| self.slots.get(i).as_ref())
+    }
+
+    pub fn get(&self, k: &V) -> Option<&V> {
+        self.get_entry(k).map(|(_, v)| v)
+    }
+
+    pub fn contains_key(&self, k: &V) -> bool {
+        self.slot_of(k).is_some()
+    }
+
+    // A new key goes last; an existing key keeps its place and its key object.
+    pub fn assoc(&self, k: V, v: V) -> PMap {
+        let h = hash_key(&k);
+        match hfind(&self.index, h, 0, &k) {
+            Some(i) => {
+                let key = self.slots.get(i).as_ref().map_or(k, |(k0, _)| k0.clone());
+                PMap { index: self.index.clone(), slots: self.slots.set(i, Some((key, v))), count: self.count }
+            }
+            None => {
+                let id = self.slots.len;
+                PMap {
+                    index: hinsert(&self.index, h, 0, k.clone(), id),
+                    slots: self.slots.push(Some((k, v))),
+                    count: self.count + 1,
+                }
+            }
+        }
+    }
+
+    pub fn dissoc(&self, k: &V) -> PMap {
+        let h = hash_key(k);
+        let Some(i) = hfind(&self.index, h, 0, k) else { return self.clone() };
+        let m = PMap {
+            index: hremove(&self.index, h, 0, k),
+            slots: self.slots.set(i, None),
+            count: self.count - 1,
+        };
+        if m.slots.len > 32 && m.count * 2 < m.slots.len {
+            return PMap::from_pairs(m.iter().cloned().collect());
+        }
+        m
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(V, V)> + '_ {
+        self.slots.iter().filter_map(|s| s.as_ref())
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &V> + '_ {
+        self.iter().map(|(k, _)| k)
+    }
+
+    // Later pairs win; a key keeps the position of its first occurrence.
+    pub fn from_pairs(xs: Vec<(V, V)>) -> PMap {
+        xs.into_iter().fold(PMap::new(), |m, (k, v)| m.assoc(k, v))
+    }
+}
+
+#[derive(Clone)]
+pub struct PSet(PMap);
+
+impl PSet {
+    pub fn new() -> Self {
+        PSet(PMap::new())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    // The stored element equal to x.
+    pub fn get(&self, x: &V) -> Option<&V> {
+        self.0.get_entry(x).map(|(k, _)| k)
+    }
+
+    pub fn contains(&self, x: &V) -> bool {
+        self.0.contains_key(x)
+    }
+
+    pub fn conj(&self, x: V) -> PSet {
+        if self.contains(&x) { self.clone() } else { PSet(self.0.assoc(x, V::Nil)) }
+    }
+
+    pub fn disj(&self, x: &V) -> PSet {
+        PSet(self.0.dissoc(x))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &V> + '_ {
+        self.0.keys()
+    }
+
+    pub fn from_vec(xs: Vec<V>) -> PSet {
+        xs.into_iter().fold(PSet::new(), |s, x| s.conj(x))
+    }
+}
+
+pub fn map_from_pairs(xs: Vec<(V, V)>) -> V {
+    V::Map(Rc::new(PMap::from_pairs(xs)))
+}
+
+pub fn set_from_vec(xs: Vec<V>) -> V {
+    V::Set(Rc::new(PSet::from_vec(xs)))
 }
 
 // ---- exceptions -----------------------------------------------------------
@@ -138,27 +547,18 @@ pub fn listv(xs: Vec<V>) -> V {
 }
 
 pub fn setv(xs: Vec<V>) -> V {
-    let mut out: Vec<V> = Vec::new();
-    for x in xs {
-        if !out.iter().any(|y| eq(&x, y)) {
-            out.push(x);
-        }
-    }
-    V::Set(Rc::new(out))
+    set_from_vec(xs)
 }
 
 // Flat key/value list, later keys win.
 pub fn mapv(xs: Vec<V>) -> V {
-    let mut out: Vec<(V, V)> = Vec::new();
+    let mut m = PMap::new();
     let mut it = xs.into_iter();
     while let Some(k) = it.next() {
         let v = it.next().unwrap_or_else(|| fail("No value supplied for key"));
-        match out.iter().position(|(kk, _)| eq(kk, &k)) {
-            Some(i) => out[i].1 = v,
-            None => out.push((k, v)),
-        }
+        m = m.assoc(k, v);
     }
-    V::Map(Rc::new(out))
+    V::Map(Rc::new(m))
 }
 
 pub fn fnv<F: Fn(&[V]) -> V + 'static>(f: F) -> V {
@@ -189,13 +589,9 @@ pub fn eq(a: &V, b: &V) -> bool {
         | (V::List(x), V::Vector(y)) => {
             x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| eq(p, q))
         }
-        (V::Set(x), V::Set(y)) => {
-            x.len() == y.len() && x.iter().all(|p| y.iter().any(|q| eq(p, q)))
-        }
+        (V::Set(x), V::Set(y)) => x.len() == y.len() && x.iter().all(|p| y.contains(p)),
         (V::Map(x), V::Map(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .all(|(k, v)| y.iter().any(|(k2, v2)| eq(k, k2) && eq(v, v2)))
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|v2| eq(v, v2)))
         }
         (V::Fn(x), V::Fn(y)) => Rc::ptr_eq(x, y),
         (V::Atom(x), V::Atom(y)) => Rc::ptr_eq(x, y),
@@ -209,7 +605,10 @@ pub fn eq(a: &V, b: &V) -> bool {
                 || x.kind == ObjKind::Record
                     && y.kind == ObjKind::Record
                     && x.class == y.class
-                    && eq(&V::Map(x.fields.clone()), &V::Map(y.fields.clone()))
+                    && x.fields.len() == y.fields.len()
+                    && x.fields.iter().all(|(k, v)| {
+                        y.fields.iter().any(|(k2, v2)| eq(k, k2) && eq(v, v2))
+                    })
         }
         _ => false,
     }
@@ -235,7 +634,8 @@ fn to_i64(v: &V) -> i64 {
 fn seq_cow(v: &V) -> Cow<'_, [V]> {
     match v {
         V::Nil => Cow::Owned(Vec::new()),
-        V::Vector(x) | V::List(x) | V::Set(x) => Cow::Borrowed(&x[..]),
+        V::Vector(x) | V::List(x) => Cow::Borrowed(&x[..]),
+        V::Set(x) => Cow::Owned(x.iter().cloned().collect()),
         V::Map(m) => Cow::Owned(
             m.iter()
                 .map(|(k, v)| vecv(vec![k.clone(), v.clone()]))
@@ -318,7 +718,7 @@ pub fn pr(v: &V, readably: bool) -> String {
         // Elements of a collection always print readably (strings quoted).
         V::Vector(xs) => format!("[{}]", join_pr(xs, true, " ")),
         V::List(xs) => format!("({})", join_pr(xs, true, " ")),
-        V::Set(xs) => format!("#{{{}}}", join_pr(xs, true, " ")),
+        V::Set(xs) => format!("#{{{}}}", xs.iter().map(|x| pr(x, true)).collect::<Vec<_>>().join(" ")),
         V::Map(m) => {
             let parts: Vec<String> = m
                 .iter()
@@ -728,12 +1128,12 @@ pub fn c_cons(a: &[V]) -> V {
 
 fn get_in(m: &V, k: &V) -> Option<V> {
     match m {
-        V::Map(xs) => xs.iter().find(|(kk, _)| eq(kk, k)).map(|(_, v)| v.clone()),
+        V::Map(m) => m.get(k).cloned(),
         V::Vector(xs) | V::List(xs) => match k {
             V::Int(i) if *i >= 0 && (*i as usize) < xs.len() => Some(xs[*i as usize].clone()),
             _ => None,
         },
-        V::Set(xs) => xs.iter().find(|x| eq(x, k)).cloned(),
+        V::Set(xs) => xs.get(k).cloned(),
         V::Obj(o) if matches!(o.kind, ObjKind::Record | ObjKind::Type) => {
             o.fields.iter().find(|(kk, _)| eq(kk, k)).map(|(_, v)| v.clone())
         }
@@ -784,16 +1184,11 @@ fn map_put(m: &V, k: V, v: V) -> V {
             return with_fields(o, xs);
         }
     }
-    let mut xs: Vec<(V, V)> = match m {
-        V::Map(x) => (**x).clone(),
-        V::Nil => Vec::new(),
+    match m {
+        V::Map(x) => V::Map(Rc::new(x.assoc(k, v))),
+        V::Nil => V::Map(Rc::new(PMap::new().assoc(k, v))),
         _ => fail("assoc expects a map"),
-    };
-    match xs.iter().position(|(kk, _)| eq(kk, &k)) {
-        Some(i) => xs[i].1 = v,
-        None => xs.push((k, v)),
     }
-    V::Map(Rc::new(xs))
 }
 
 pub fn c_assoc(a: &[V]) -> V {
@@ -824,14 +1219,7 @@ pub fn c_assoc(a: &[V]) -> V {
 
 pub fn c_dissoc(a: &[V]) -> V {
     match &a[0] {
-        V::Map(xs) => {
-            let ys: Vec<(V, V)> = xs
-                .iter()
-                .filter(|(k, _)| !a[1..].iter().any(|x| eq(k, x)))
-                .cloned()
-                .collect();
-            V::Map(Rc::new(ys))
-        }
+        V::Map(m) => V::Map(Rc::new(a[1..].iter().fold((**m).clone(), |m, k| m.dissoc(k)))),
         // Removing a declared field turns a record into a plain map.
         V::Obj(o) if o.kind == ObjKind::Record => {
             let ys: Vec<(V, V)> = o
@@ -841,7 +1229,7 @@ pub fn c_dissoc(a: &[V]) -> V {
                 .cloned()
                 .collect();
             if a[1..].iter().any(|x| o.basis.iter().any(|b| eq(b, x))) {
-                V::Map(Rc::new(ys))
+                map_from_pairs(ys)
             } else {
                 with_fields(o, ys)
             }
@@ -852,14 +1240,7 @@ pub fn c_dissoc(a: &[V]) -> V {
 
 pub fn c_disj(a: &[V]) -> V {
     match &a[0] {
-        V::Set(xs) => {
-            let ys: Vec<V> = xs
-                .iter()
-                .filter(|x| !a[1..].iter().any(|y| eq(x, y)))
-                .cloned()
-                .collect();
-            V::Set(Rc::new(ys))
-        }
+        V::Set(xs) => V::Set(Rc::new(a[1..].iter().fold((**xs).clone(), |s, x| s.disj(x)))),
         other => other.clone(),
     }
 }
@@ -879,13 +1260,7 @@ pub fn c_conj(a: &[V]) -> V {
                 listv(ys)
             }
             V::Set(xs) => {
-                if xs.iter().any(|y| eq(y, x)) {
-                    cur.clone()
-                } else {
-                    let mut ys = (**xs).clone();
-                    ys.push(x.clone());
-                    V::Set(Rc::new(ys))
-                }
+                if xs.contains(x) { cur.clone() } else { V::Set(Rc::new(xs.conj(x.clone()))) }
             }
             V::Map(_) => {
                 let kv = items(x);
@@ -1344,8 +1719,8 @@ pub fn math_min(a: &[V]) -> V {
 pub fn c_empty(a: &[V]) -> V {
     match &a[0] {
         V::Vector(_) => vecv(Vec::new()),
-        V::Map(_) => V::Map(Rc::new(Vec::new())),
-        V::Set(_) => V::Set(Rc::new(Vec::new())),
+        V::Map(_) => V::Map(Rc::new(PMap::new())),
+        V::Set(_) => V::Set(Rc::new(PSet::new())),
         V::List(_) => listv(Vec::new()),
         V::Str(_) => s(""),
         _ => V::Nil,
@@ -1524,36 +1899,37 @@ pub fn c_constantly(a: &[V]) -> V {
     fnv(move |_xs: &[V]| v.clone())
 }
 
+// Groups are collected in plain vectors indexed by a map from key to
+// position, then assembled into the result map once.
 pub fn c_group_by(a: &[V]) -> V {
-    let mut out: Vec<(V, V)> = Vec::new();
+    let mut index = PMap::new();
+    let mut groups: Vec<(V, Vec<V>)> = Vec::new();
     for x in items(&a[1]) {
         let k = call(&a[0], &[x.clone()]);
-        match out.iter().position(|(kk, _)| eq(kk, &k)) {
-            Some(i) => {
-                if let V::Vector(xs) = &out[i].1 {
-                    let mut ys = (**xs).clone();
-                    ys.push(x);
-                    out[i].1 = vecv(ys);
-                }
+        match index.get(&k) {
+            Some(V::Int(i)) => groups[*i as usize].1.push(x),
+            _ => {
+                index = index.assoc(k.clone(), V::Int(groups.len() as i64));
+                groups.push((k, vec![x]));
             }
-            None => out.push((k, vecv(vec![x]))),
         }
     }
-    V::Map(Rc::new(out))
+    map_from_pairs(groups.into_iter().map(|(k, xs)| (k, vecv(xs))).collect())
 }
 
 pub fn c_frequencies(a: &[V]) -> V {
-    let mut out: Vec<(V, V)> = Vec::new();
+    let mut index = PMap::new();
+    let mut counts: Vec<(V, i64)> = Vec::new();
     for x in items(&a[0]) {
-        match out.iter().position(|(kk, _)| eq(kk, &x)) {
-            Some(i) => {
-                let n = to_i64(&out[i].1) + 1;
-                out[i].1 = V::Int(n);
+        match index.get(&x) {
+            Some(V::Int(i)) => counts[*i as usize].1 += 1,
+            _ => {
+                index = index.assoc(x.clone(), V::Int(counts.len() as i64));
+                counts.push((x, 1));
             }
-            None => out.push((x, V::Int(1))),
         }
     }
-    V::Map(Rc::new(out))
+    map_from_pairs(counts.into_iter().map(|(k, n)| (k, V::Int(n))).collect())
 }
 
 pub fn c_zipmap(a: &[V]) -> V {
@@ -2405,8 +2781,13 @@ fn cljd_write_value(
             bytes.push(match value { V::Str(_) => b's', V::Kw(_) => b'k', _ => b'y' });
             cljd_write_string(bytes, text);
         }
-        V::Vector(values) | V::List(values) | V::Set(values) => {
-            bytes.push(match value { V::Vector(_) => b'v', V::List(_) => b'l', _ => b'e' });
+        V::Vector(values) | V::List(values) => {
+            bytes.push(match value { V::Vector(_) => b'v', _ => b'l' });
+            bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
+            return values.iter().all(|value| cljd_write_value(bytes, atoms, value));
+        }
+        V::Set(values) => {
+            bytes.push(b'e');
             bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
             return values.iter().all(|value| cljd_write_value(bytes, atoms, value));
         }
@@ -2530,7 +2911,7 @@ pub fn seq_step(v: &V) -> Option<(V, V)> {
     match v {
         V::Nil => None,
         V::Lazy(l) => force(l),
-        V::Vector(x) | V::List(x) | V::Set(x) => slice_step(x, 0),
+        V::Vector(x) | V::List(x) => slice_step(x, 0),
         other => slice_step(&Rc::new(items(other)), 0),
     }
 }
@@ -2828,11 +3209,11 @@ fn is_record(v: &V) -> bool {
     matches!(v, V::Obj(o) if o.kind == ObjKind::Record)
 }
 
-// Map entries of a map or a record.
-fn map_entries(v: &V) -> Option<&Rc<Vec<(V, V)>>> {
+// Map entries of a map or a record, in order.
+fn map_entries(v: &V) -> Option<Vec<(V, V)>> {
     match v {
-        V::Map(m) => Some(m),
-        V::Obj(o) if o.kind == ObjKind::Record => Some(&o.fields),
+        V::Map(m) => Some(m.iter().cloned().collect()),
+        V::Obj(o) if o.kind == ObjKind::Record => Some((*o.fields).clone()),
         _ => None,
     }
 }
@@ -2882,7 +3263,7 @@ pub fn c_rt_record(a: &[V]) -> V {
             }
         }
         m => {
-            let entries = map_entries(m).map(|e| (**e).clone()).unwrap_or_default();
+            let entries = map_entries(m).unwrap_or_default();
             for k in &basis {
                 let v = entries.iter().find(|(kk, _)| eq(kk, k)).map(|(_, v)| v.clone());
                 fields.push((k.clone(), v.unwrap_or(V::Nil)));
@@ -3672,23 +4053,20 @@ pub fn c_run_B(a: &[V]) -> V {
     V::Nil
 }
 
+// Sorted maps and sets are sorted when built (later assoc/conj append).
 pub fn c_sorted_map(a: &[V]) -> V {
-    let mut pairs: Vec<(V, V)> = Vec::new();
-    for c in a.chunks(2) {
-        let v = c.get(1).cloned().unwrap_or(V::Nil);
-        match pairs.iter().position(|(k, _)| eq(k, &c[0])) {
-            Some(i) => pairs[i].1 = v,
-            None => pairs.push((c[0].clone(), v)),
-        }
-    }
+    let mut pairs: Vec<(V, V)> = match mapv(a.to_vec()) {
+        V::Map(m) => m.iter().cloned().collect(),
+        _ => Vec::new(),
+    };
     pairs.sort_by(|p, q| compare(&p.0, &q.0));
-    V::Map(Rc::new(pairs))
+    map_from_pairs(pairs)
 }
 
 pub fn c_sorted_set(a: &[V]) -> V {
     let mut xs = items(&setv(a.to_vec()));
     xs.sort_by(compare);
-    V::Set(Rc::new(xs))
+    set_from_vec(xs)
 }
 
 pub fn c_reversible_Q(a: &[V]) -> V {
@@ -4131,7 +4509,7 @@ pub fn c_merge_with(a: &[V]) -> V {
     for m in &a[1..] {
         let Some(entries) = map_entries(m) else { continue };
         if matches!(cur, V::Nil) {
-            cur = V::Map(Rc::new(Vec::new()));
+            cur = V::Map(Rc::new(PMap::new()));
         }
         for (k, v) in entries.iter() {
             let nv = match get_in(&cur, k) {
@@ -4146,7 +4524,7 @@ pub fn c_merge_with(a: &[V]) -> V {
 
 pub fn c_update_keys(a: &[V]) -> V {
     let mut out = Vec::new();
-    for (k, v) in map_entries(&a[0]).map(|e| (**e).clone()).unwrap_or_default() {
+    for (k, v) in map_entries(&a[0]).unwrap_or_default() {
         out.push(call(&a[1], &[k]));
         out.push(v);
     }
@@ -4155,7 +4533,7 @@ pub fn c_update_keys(a: &[V]) -> V {
 
 pub fn c_update_vals(a: &[V]) -> V {
     let mut out = Vec::new();
-    for (k, v) in map_entries(&a[0]).map(|e| (**e).clone()).unwrap_or_default() {
+    for (k, v) in map_entries(&a[0]).unwrap_or_default() {
         out.push(k);
         out.push(call(&a[1], &[v]));
     }
