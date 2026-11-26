@@ -1,5 +1,5 @@
 // Scans runtime/cljd_rt.rs for the callable library functions (c_*, str_*,
-// math_*, spec_*) so the code generator can check that a name exists before it
+// math_*, spec_*, gen_*, stest_*) so the code generator can check that a name exists before it
 // emits a call to it.
 use std::env;
 use std::fs;
@@ -18,7 +18,9 @@ fn main() {
             if name.starts_with("c_")
                 || name.starts_with("str_")
                 || name.starts_with("math_")
-                || name.starts_with("spec_") {
+                || name.starts_with("spec_")
+                || name.starts_with("gen_")
+                || name.starts_with("stest_") {
                 names.push(name);
             }
         }

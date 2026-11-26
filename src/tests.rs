@@ -211,3 +211,67 @@ fn repl_classifies_definitions() {
     );
     assert_eq!(forms[4].0.trim(), "(+ 1 2)");
 }
+
+// ---- regular expressions, sorted collections, concurrency ------------------------
+
+#[test]
+fn regexes_have_groups_and_alternation() {
+    let re = rt::c_re_pattern(&[rt::s("(\\d+)-(a|b)?")]);
+    assert_eq!(pr(&rt::c_re_find(&[re.clone(), rt::s("x 12-b y")])), "[\"12-b\" \"12\" \"b\"]");
+    assert_eq!(pr(&rt::c_re_find(&[re.clone(), rt::s("7-")])), "[\"7-\" \"7\" nil]");
+    assert_eq!(pr(&rt::c_re_matches(&[re, rt::s("12-c")])), "nil");
+    assert_eq!(pr(&rt::str_split(&[rt::s("a1b22c"), rt::c_re_pattern(&[rt::s("\\d+")])])), "[\"a\" \"b\" \"c\"]");
+}
+
+#[test]
+fn sorted_maps_stay_sorted() {
+    let m = rt::c_sorted_map(&[int(5), int(0), int(1), int(0)]);
+    let m = rt::c_assoc(&[m, int(3), int(0), int(-1), int(0)]);
+    assert_eq!(pr(&rt::c_keys(&[m])), "(-1 1 3 5)");
+    let s = rt::c_conj(&[rt::c_sorted_set_by(&[rt::fnv(rt::c__GT)]), int(1), int(3), int(2)]);
+    assert_eq!(pr(&s), "#{3 2 1}");
+}
+
+#[test]
+fn futures_run_on_other_threads() {
+    let main = std::thread::current().id();
+    let fut = rt::c_rt_future(&[rt::fnv(move |_| V::Bool(std::thread::current().id() != main))]);
+    assert_eq!(pr(&rt::c_deref(&[fut])), "true");
+    let a = rt::c_atom(&[int(0)]);
+    let futs: Vec<V> = (0..4)
+        .map(|_| {
+            let a = a.clone();
+            rt::c_rt_future(&[rt::fnv(move |_| {
+                for _ in 0..500 {
+                    rt::c_swap_B(&[a.clone(), rt::fnv(rt::c_inc)]);
+                }
+                V::Nil
+            })])
+        })
+        .collect();
+    for f in futs {
+        rt::c_deref(&[f]);
+    }
+    assert_eq!(pr(&rt::c_deref(&[a])), "2000");
+}
+
+// ---- namespaces and macros -----------------------------------------------------
+
+#[test]
+fn links_required_namespaces_with_their_own_names() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let src = std::fs::read_to_string(dir.join("multi.cljd")).unwrap();
+    let code = crate::compiler::compile_source(&src, &dir, true, false).unwrap();
+    // multi.util/helper and the main namespace's helper are distinct functions.
+    assert!(code.contains("fn f_multi_DTutil_x24_helper("), "library function");
+    assert!(code.contains("fn f_helper("), "main function");
+}
+
+#[test]
+fn macro_code_supports_loop_recur_case_and_threading() {
+    let code = compile(
+        "(defmacro m [n] (loop [i 0 acc []] (if (< i n) (recur (inc i) (conj acc (case (mod i 2) 0 :even :odd))) (-> acc count (* 10)))))\n(defn main [] (m 3))",
+    )
+    .unwrap();
+    assert!(code.contains("V::Int(30i64)"), "{code}");
+}

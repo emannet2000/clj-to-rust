@@ -54,8 +54,9 @@ compiler diagnostics include locations in the REPL input.
 ## Tests
 
 ```sh
-cargo test                    # unit tests: reader, persistent maps, lazy seqs,
-                              # compiler errors, source maps, REPL forms
+cargo test                    # unit tests: persistent maps, lazy seqs, regexes,
+                              # sorted collections, futures, compiler errors,
+                              # namespace linking, macro code, source maps, REPL
 scripts/test_examples.sh      # transpile, rustc, run and diff examples/*.cljd
 selfhost/build.sh             # bootstrap, fixed point, examples, probe, CLI
 ```
@@ -81,8 +82,7 @@ That script:
 4. checks the fixed point `stage2.rs == stage3.rs`;
 5. checks that the Rust compiler and the self-hosted compiler emit
    byte-identical Rust for the compiler source (`stage1.rs == stage2.rs`);
-6. checks the supported examples (all but `collections`) and the feature
-   probes. A transpilation, Rust build, execution,
+6. checks every example and the feature probes. A transpilation, Rust build, execution,
    or output mismatch in any supported example fails the bootstrap.
 
 The sources are split by concern, all in plain Clojure:
@@ -105,6 +105,7 @@ compile `examples/macros.cljd` without running the bootstrap executable.
 ## Design
 
 - `src/reader.rs`: reader; forms carry source lines and columns.
+- `src/link.rs`: links required namespaces into one program (see Status).
 - `src/desugar.rs`: built-in macros, run by the macro expander so both
   compilers share them: `letfn`, `for`, `while`, `doto`, `cond->`, `some->`,
   `as->`, `condp`, `if-some`, `with-open`, `assert`, records, types,
@@ -116,10 +117,14 @@ compile `examples/macros.cljd` without running the bootstrap executable.
   `loop`/`recur` become labelled Rust loops. Closures copy the locals they
   can see, so they own their values. `try`/`throw` use `catch_unwind` and a
   parked exception value; `recur` inside a `try` or `binding` body parks its
-  arguments and the loop continues after the form. Globals are
-  `thread_local` `RefCell`s, so `binding` can rebind them.
+  arguments and the loop continues after the form. Globals are `Var`
+  statics shared by all threads; `binding` pushes a per-thread binding,
+  which futures inherit.
 - `runtime/cljd_rt.rs`: the runtime, embedded in every output file.
-  `build.rs` scans it for `c_*`, `str_*`, `math_*` and `spec_*` functions,
+  Values can cross threads: reference counts are atomic (`Arc`) and mutable
+  cells are read-write locks behind a `RefCell`-style API.
+  `build.rs` scans it for `c_*`, `str_*`, `math_*`, `spec_*`, `gen_*` and
+  `stest_*` functions,
   so the generator only emits calls to functions that exist. Maps and sets
   are persistent: a hash trie indexing an insertion-ordered persistent
   vector, so lookups are near O(1), `assoc`/`dissoc` are O(log32 n) and
@@ -130,6 +135,7 @@ compile `examples/macros.cljd` without running the bootstrap executable.
 Supported:
 
 - Reader: lists, vectors, maps, sets, strings, chars, numbers, keywords,
+  auto-resolved keywords (`::k`, `::alias/k`), regex literals (`#"..."`),
   quote, deref, `#()`, `#{}`, `#_`, metadata (ignored).
 - Special forms and macros: `def`, `defn`/`defn-` (multi-arity, variadic),
   `fn`, `let`/`loop` with full destructuring, `recur` (also inside `try`
@@ -139,53 +145,82 @@ Supported:
   `..`), `doseq`, `dotimes`, `for` (`:let`, `:when`, `:while`), `while`,
   `letfn`, `binding`, `try`/`catch`/`finally` (several typed catches,
   ClojureDart's untyped `(catch e ...)`), `throw`, `assert`, `with-open`,
-  `delay`, `future`, `dosync`, `locking`, `comment`, `declare`.
+  `delay`, `future`, `dosync`, `locking`, `pvalues`, `comment`, `declare`.
 - `defprotocol`/`definterface`, `defrecord` (map behaviour, `->R`,
-  `map->R`, `R.`), `deftype`, `extend-type`, `extend-protocol`, `reify`,
+  `map->R`, `R.`), `deftype` (fields can be `set!` in its methods),
+  `extend-type`, `extend-protocol`, `extend` with a method map, `reify`,
   `satisfies?`; `defmulti`/`defmethod` with `:default` and `derive`/`isa?`
   hierarchies.
 - Lazy sequences: `lazy-seq`, `iterate`, `repeatedly`, `repeat`, `cycle`,
   `(range)`. Sequence functions (`map`, `filter`, `take`, `drop`,
   `concat`, `mapcat`, `partition`, `distinct`, `flatten`, `for`, ...) stay
   eager on collections and are lazy when given a lazy seq. `reduce` honours
-  `reduced`.
+  `reduced`. `apply` passes an infinite seq to a variadic function: the
+  rest argument stays lazy.
+- Concurrency: `future`, `pmap`, `pcalls` and agent actions run on OS
+  threads. `deref` of a future or promise blocks (with an optional
+  timeout), and exceptions in a future are rethrown by `deref`. `swap!` is a
+  compare-and-set loop. Agents apply actions in order; `await` waits for
+  them. `dosync` and `locking` take one global reentrant lock, so
+  transactions are serialized. A program waits for its threads before it
+  exits.
 - Core library: arithmetic, comparison, predicates, printing, collections,
-  sequences, atoms, volatiles, transients, refs/agents/promises (run
-  synchronously on one thread), exceptions (`ex-info`, `ex-message`,
-  `ex-data`, `ex-cause`), regular expressions (`re-seq`, `re-find`,
-  `re-matches`: literals, classes, `* + ?`), random numbers, arrays,
-  `clojure.string`, `dart:math`, and a subset of `clojure.spec.alpha`
-  (`def`, `and`, `or`, `keys`, `nilable`, `coll-of`, `valid?`, `conform`,
-  `explain-str`).
-- Interop: a table of common string, list and number methods, `Uri.`,
-  `List/generate`, `Math/...`, exception constructors, and `dart:io` files
-  (`File.`, `openSync`, `writeStringSync`, `lengthSync`, ...).
-- Macros: `defmacro`, syntax-quote, auto-gensyms, helper `defn`s, and
-  macros from required `.clj` namespaces next to the input.
-- Examples: 10 of the 11 `examples/*.cljd` programs produce their
-  `.expected` output with both compilers. `collections` does not; see below.
+  sorted maps and sets (`sorted-map-by`, `sorted-set-by`, `subseq`,
+  `rsubseq`; they stay sorted under `assoc`/`conj`), sequences, atoms,
+  volatiles, transients, exceptions (`ex-info`, `ex-message`, `ex-data`,
+  `ex-cause`; `pr` prints `#error {:cause .. :via [..]}`), `format`,
+  random numbers, arrays, `clojure.string` (`split` and `replace` take
+  regexes) and `dart:math`.
+- Regular expressions: groups, non-capturing groups, alternation, classes,
+  anchors, `\b`, back references, `* + ? {n,m}` and their lazy forms, and
+  `(?i)`. `re-find`, `re-matches` and `re-seq` return a match vector when
+  the pattern has groups.
+- `clojure.spec.alpha`: `def`, `and`, `or`, `nilable`, `keys` (`:req`,
+  `:opt`, `:req-un`, `:opt-un`), `merge`, `coll-of`/`every` (`:kind`,
+  `:count`, `:min-count`, `:max-count`, `:distinct`), `map-of`, `tuple`,
+  `int-in`, `double-in`, the regex ops `cat`, `alt`, `*`, `+`, `?`,
+  `valid?`, `conform`, `explain`, `explain-str`, `explain-data` (with
+  predicate source forms), `assert`, `form`, `describe`, `fdef`, `gen`,
+  `exercise`, `with-gen`; `clojure.spec.gen.alpha` (`sample`, `generate`,
+  `elements`, `return`, `fmap`, `such-that`, `one-of`, `choose`, `vector`,
+  `tuple` and type generators); `clojure.spec.test.alpha/check`.
+- Interop: string, number and collection methods; `Date.`, `DateTime`
+  (`now`, `parse`, fields), `Duration.`, `Random.`, `ArrayList.`,
+  `HashMap.`, `HashSet.` (mutable), `StringBuilder.`, `Object.`, `Uri.`,
+  `RegExp.`; `Math/...`, `Character/...`, `Integer/...`, `String/format`,
+  `System/getenv`, `System/nanoTime`, `Thread/sleep`, `UUID/randomUUID`;
+  exception constructors; `dart:io` files; `(set! (.-field obj) v)`.
+- Namespaces: `(:require [my.lib :as l :refer [f]])` compiles `my/lib.cljd`
+  (or `.cljc`) into the program, dependencies first, from the input's
+  directory or the source root implied by its `ns`. Each namespace keeps
+  its own names. A required `.clj` file is a macro-only namespace, as in
+  ClojureDart.
+- Macros: `defmacro`, syntax-quote, auto-gensyms and helper `defn`s. Macro
+  code runs in an interpreter that supports `loop`/`recur`, `->`, `case`,
+  `try`, `doseq`, `if-let`, full destructuring, and the built-in macros
+  above (`for`, `letfn`, interop, ...).
+- Examples: all `examples/*.cljd` programs produce their `.expected` output
+  with both compilers.
 - Self-hosting: `selfhost/cljd2rust.clj` reproduces itself byte-for-byte
   and emits the same Rust as the Rust compiler.
 
-Not supported yet (the transpiler reports an error instead of emitting
-broken code):
+Not supported:
 
-- `apply` with an infinite lazy seq as the last argument: arguments are
-  passed as a slice, so the seq is realized (the last lines of
-  `examples/collections.cljd` hang for this reason).
-- Macro bodies: `loop`/`recur`, `->`, `case`, and interop are not
-  supported in macro code. `.cljd` namespaces required by a program are not
-  linked (only their macros are loaded).
-- Interop beyond the table above, `set!` on fields, mutable `deftype`
-  fields, `extend` with a method map.
-- The ClojureDart Flutter DSL.
+- The ClojureDart Flutter DSL (`f/widget` and the Flutter widget classes):
+  the output is a native Rust program, and there is no Flutter for it to
+  call.
+- Interop with classes outside the emulated set above: the transpiler
+  reports the constructor or method instead of emitting broken code.
+- Real STM: transactions do not retry; they run one at a time.
+- `clojure.spec.test.alpha/instrument` (calls are compiled to direct
+  function calls).
 
 Known limitations of the runtime:
 
-- Single-threaded: futures, agents and refs run synchronously.
-- Sorted maps and sets are sorted when built; later `assoc`/`conj` append.
-- Regular expressions are a small backtracking subset (no groups or
-  alternation).
+- Every field of a `deftype` is mutable (metadata such as `^:mutable` is
+  ignored by the reader).
+- Thread safety costs some speed: map-heavy code runs about 30% slower than
+  the earlier single-threaded runtime.
 - `try` and `binding` bodies are Rust closures; `recur` through them uses
   a parked-argument handoff rather than a direct jump.
 - Division of two integers returns an integer when exact, otherwise a float

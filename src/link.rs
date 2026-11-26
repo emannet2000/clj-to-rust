@@ -30,6 +30,10 @@ const RUNTIME_LIBS: &[&str] = &[
     "clojure.spec.alpha",
     "cljs.spec.alpha",
     "cljd.spec.alpha",
+    "clojure.spec.gen.alpha",
+    "cljs.spec.gen.alpha",
+    "clojure.spec.test.alpha",
+    "cljs.spec.test.alpha",
 ];
 
 pub struct Require {
@@ -59,6 +63,42 @@ pub fn ns_name(forms: &[Form]) -> Option<String> {
         K::List(xs) => xs.get(1).and_then(sym_name).map(String::from),
         _ => None,
     })
+}
+
+/// Resolves auto-resolved keywords (read as ":name" or ":alias/name") to
+/// `ns/name` and `lib/name`.
+pub fn resolve_keywords(forms: &[Form]) -> R<Vec<Form>> {
+    let ns = ns_name(forms).unwrap_or_else(|| "user".to_string());
+    let aliases: HashMap<String, String> =
+        requires(forms).into_iter().filter_map(|r| Some((r.alias?, r.lib))).collect();
+    fn walk(f: &Form, ns: &str, aliases: &HashMap<String, String>) -> R<Form> {
+        let all = |xs: &[Form]| xs.iter().map(|x| walk(x, ns, aliases)).collect::<R<Vec<_>>>();
+        let k = match &f.k {
+            K::Kw(k) if k.starts_with(':') => {
+                let name = &k[1..];
+                match name.split_once('/') {
+                    Some((a, n)) => match aliases.get(a) {
+                        Some(lib) => K::Kw(format!("{}/{}", lib, n)),
+                        None => return Err(format!("line {}: invalid keyword ::{}: no alias '{}'", f.line, name, a)),
+                    },
+                    None => K::Kw(format!("{}/{}", ns, name)),
+                }
+            }
+            K::List(xs) => K::List(all(xs)?),
+            K::Vector(xs) => K::Vector(all(xs)?),
+            K::Map(xs) => K::Map(all(xs)?),
+            K::Set(xs) => K::Set(all(xs)?),
+            K::FnLit(xs) => K::FnLit(all(xs)?),
+            K::Quote(x) => K::Quote(Box::new(walk(x, ns, aliases)?)),
+            K::SyntaxQuote(x) => K::SyntaxQuote(Box::new(walk(x, ns, aliases)?)),
+            K::Unquote(x) => K::Unquote(Box::new(walk(x, ns, aliases)?)),
+            K::UnquoteSplice(x) => K::UnquoteSplice(Box::new(walk(x, ns, aliases)?)),
+            K::Deref(x) => K::Deref(Box::new(walk(x, ns, aliases)?)),
+            other => other.clone(),
+        };
+        Ok(Form { k, line: f.line, column: f.column })
+    }
+    forms.iter().map(|f| walk(f, &ns, &aliases)).collect()
 }
 
 /// The `:require` entries of a file's `(ns ...)` form.

@@ -309,7 +309,9 @@ fn parse_atom(tok: &str) -> Result<K, String> {
         _ => {}
     }
     if let Some(rest) = tok.strip_prefix(':') {
-        if rest.is_empty() || rest.starts_with(':') {
+        // ::name is kept as ":name" and resolved against the namespace by
+        // the macro expander.
+        if rest.is_empty() || rest == ":" || rest.starts_with("::") {
             return Err(format!("unsupported keyword {}", tok));
         }
         return Ok(K::Kw(rest.to_string()));

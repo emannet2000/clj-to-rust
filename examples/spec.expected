@@ -1,7 +1,7 @@
 valid true false
 conform 3 :clojure.spec.alpha/invalid
 person true false
-explain -1 - failed: and
+explain -1 - failed: (fn [%] (>= % 0)) spec: :spec/age
 
 nilable true
 coll-of true

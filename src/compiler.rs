@@ -85,6 +85,8 @@ fn lib_prefix(lib: &str) -> Option<&'static str> {
         "dart:math" => Some("math_"),
         "clojure.string" | "cljd.string" => Some("str_"),
         "clojure.spec.alpha" | "cljs.spec.alpha" | "cljd.spec.alpha" => Some("spec_"),
+        "clojure.spec.gen.alpha" | "cljs.spec.gen.alpha" => Some("gen_"),
+        "clojure.spec.test.alpha" | "cljs.spec.test.alpha" => Some("stest_"),
         _ => None,
     }
 }
@@ -246,7 +248,7 @@ impl Compiler {
             code
         };
         Ok(format!(
-            "thread_local! {{\n    static d_{}: RefCell<V> = RefCell::new({});\n}}\n",
+            "static d_{}: Var = Var::new(|| RefCell::new({}));\n",
             munge(name),
             code
         ))
@@ -517,7 +519,7 @@ impl Compiler {
     /// `alias/name` -> the runtime function, when it exists.
     fn qualified(&self, name: &str) -> Option<String> {
         let (ns, n) = name.split_once('/')?;
-        let prefix = self.aliases.get(ns)?;
+        let prefix = self.aliases.get(ns).map(String::as_str).or_else(|| lib_prefix(ns))?;
         let r = format!("{}{}", prefix, munge(n));
         if has_rt(&r) {
             Some(r)
@@ -1172,7 +1174,7 @@ impl Compiler {
             vars.push((munge(name), t));
         }
         for (var, t) in &vars {
-            code.push_str(&format!("let {t} = d_{var}.with(|v| v.replace({t})); "));
+            code.push_str(&format!("d_{var}.push_binding({t}); "));
         }
         let recurs_before = self.try_recurs;
         let mut body_env = env.clone();
@@ -1182,8 +1184,8 @@ impl Compiler {
         let body = self.do_block(&args[1..], &body_env)?;
         let r = self.fresh("res");
         code.push_str(&format!("let {r} = catch_clj(|| {body}); "));
-        for (var, t) in &vars {
-            code.push_str(&format!("d_{var}.with(|v| *v.borrow_mut() = {t}); "));
+        for (var, _) in vars.iter().rev() {
+            code.push_str(&format!("d_{var}.pop_binding(); "));
         }
         code.push_str(&format!("match {r} {{ Ok(v) => v, Err(e) => throw_val(e) }} }}"));
         Ok(self.continue_parked_recur(code, &r, &env.recur, recurs_before))

@@ -6,11 +6,111 @@
 // ---------------------------------------------------------------------------
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc as Rc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+// Values are shared between threads (futures, agents, pmap), so reference
+// counts are atomic (Rc is Arc) and mutable cells are locks with RefCell's
+// borrow/borrow_mut API. A panic that unwinds through a lock (a thrown
+// value) does not poison it.
+pub struct RefCell<T: ?Sized>(RwLock<T>);
+
+impl<T> RefCell<T> {
+    pub const fn new(v: T) -> Self {
+        RefCell(RwLock::new(v))
+    }
+
+    pub fn replace(&self, v: T) -> T {
+        std::mem::replace(&mut *self.borrow_mut(), v)
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl<T: ?Sized> RefCell<T> {
+    pub fn borrow(&self) -> RwLockReadGuard<'_, T> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, T> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+// A process-wide table, used like a thread_local (`X.with(|t| ...)`).
+pub struct Global<T>(LazyLock<RefCell<T>>);
+
+impl<T> Global<T> {
+    pub const fn new(init: fn() -> RefCell<T>) -> Self {
+        Global(LazyLock::new(init))
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&RefCell<T>) -> R) -> R {
+        f(&self.0)
+    }
+}
+
+// A var defined with def: a root value shared by all threads, and per-thread
+// bindings from `binding`, which futures inherit.
+pub struct Var(LazyLock<RefCell<V>>);
+
+static ACTIVE_BINDINGS: AtomicUsize = AtomicUsize::new(0);
+
+type BindingFrames = Vec<(usize, Rc<RefCell<V>>)>;
+
+thread_local! {
+    static BINDINGS: std::cell::RefCell<BindingFrames> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Var {
+    pub const fn new(init: fn() -> RefCell<V>) -> Self {
+        Var(LazyLock::new(init))
+    }
+
+    fn key(&self) -> usize {
+        self as *const Var as usize
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&RefCell<V>) -> R) -> R {
+        if ACTIVE_BINDINGS.load(AtomicOrdering::Relaxed) > 0 {
+            let key = self.key();
+            let bound = BINDINGS.with(|b| b.borrow().iter().rev().find(|(k, _)| *k == key).map(|(_, c)| c.clone()));
+            if let Some(cell) = bound {
+                return f(&cell);
+            }
+        }
+        f(&self.0)
+    }
+
+    pub fn push_binding(&self, v: V) {
+        ACTIVE_BINDINGS.fetch_add(1, AtomicOrdering::Relaxed);
+        BINDINGS.with(|b| b.borrow_mut().push((self.key(), Rc::new(RefCell::new(v)))));
+    }
+
+    pub fn pop_binding(&self) {
+        BINDINGS.with(|b| b.borrow_mut().pop());
+        ACTIVE_BINDINGS.fetch_sub(1, AtomicOrdering::Relaxed);
+    }
+}
+
+fn binding_frames() -> BindingFrames {
+    BINDINGS.with(|b| b.borrow().clone())
+}
+
+fn install_binding_frames(frames: BindingFrames) {
+    ACTIVE_BINDINGS.fetch_add(frames.len(), AtomicOrdering::Relaxed);
+    BINDINGS.with(|b| *b.borrow_mut() = frames);
+}
+
+fn drop_binding_frames() {
+    let n = BINDINGS.with(|b| std::mem::take(&mut *b.borrow_mut()).len());
+    ACTIVE_BINDINGS.fetch_sub(n, AtomicOrdering::Relaxed);
+}
 
 #[derive(Clone)]
 pub enum V {
@@ -26,7 +126,7 @@ pub enum V {
     List(Rc<Vec<V>>),
     Map(Rc<PMap>),
     Set(Rc<PSet>),
-    Fn(Rc<dyn Fn(&[V]) -> V>),
+    Fn(Rc<dyn Fn(&[V]) -> V + Send + Sync>),
     Atom(Rc<RefCell<V>>),
     Lazy(Rc<LazySeq>),
     Obj(Rc<Obj>),
@@ -38,8 +138,31 @@ pub struct LazySeq {
     state: RefCell<LazyState>,
 }
 
+// Dropping a long realized seq unlinks it iteratively; dropping each cell
+// recursively would overflow the stack.
+impl Drop for LazySeq {
+    fn drop(&mut self) {
+        let take = |st: &mut LazyState| match std::mem::replace(st, LazyState::Done(None)) {
+            LazyState::Done(Some((_, rest))) => Some(rest),
+            _ => None,
+        };
+        let Some(mut next) = take(self.state.get_mut()) else { return };
+        while let V::Lazy(rc) = next {
+            match Rc::try_unwrap(rc) {
+                Ok(mut cell) => match take(cell.state.get_mut()) {
+                    Some(rest) => next = rest,
+                    None => return,
+                },
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 enum LazyState {
-    Pending(Box<dyn FnOnce() -> Option<(V, V)>>),
+    Pending(Box<dyn FnOnce() -> Option<(V, V)> + Send + Sync>),
+    // Being realized by the thread with this id.
+    Realizing(std::thread::ThreadId),
     Done(Option<(V, V)>),
 }
 
@@ -58,6 +181,9 @@ pub enum ObjKind {
     // A deftype instance: each field value is held in an atom cell, so
     // methods can set! fields.
     Deftype,
+    // A future or promise (class "Future" or "Promise").
+    Future,
+    Agent,
 }
 
 // Records, deftypes, reify instances, exceptions and other tagged values.
@@ -637,7 +763,7 @@ pub fn mapv(xs: Vec<V>) -> V {
     V::Map(Rc::new(m))
 }
 
-pub fn fnv<F: Fn(&[V]) -> V + 'static>(f: F) -> V {
+pub fn fnv<F: Fn(&[V]) -> V + Send + Sync + 'static>(f: F) -> V {
     V::Fn(Rc::new(f))
 }
 
@@ -1777,6 +1903,8 @@ pub fn c_deref(a: &[V]) -> V {
         V::Atom(c) => c.borrow().clone(),
         V::Obj(o) if o.kind == ObjKind::Delay => force_delay(o),
         V::Obj(o) if o.kind == ObjKind::Reduced => obj_field(o, "val"),
+        V::Obj(o) if o.kind == ObjKind::Future => deref_pending(o, a),
+        V::Obj(o) if o.kind == ObjKind::Agent => c_deref(&[obj_field(o, "state")]),
         _ => fail("deref expects an atom"),
     }
 }
@@ -1791,17 +1919,70 @@ pub fn c_reset_B(a: &[V]) -> V {
     }
 }
 
+// The same object (pointer equality), or an equal scalar.
+fn identical(a: &V, b: &V) -> bool {
+    match (a, b) {
+        (V::Vector(x), V::Vector(y)) | (V::List(x), V::List(y)) => Rc::ptr_eq(x, y),
+        (V::Map(x), V::Map(y)) => Rc::ptr_eq(x, y),
+        (V::Set(x), V::Set(y)) => Rc::ptr_eq(x, y),
+        (V::Str(x), V::Str(y)) => Rc::ptr_eq(x, y) || x == y,
+        (V::Lazy(x), V::Lazy(y)) => Rc::ptr_eq(x, y),
+        (V::Obj(x), V::Obj(y)) => Rc::ptr_eq(x, y),
+        _ => eq(a, b),
+    }
+}
+
+// swap! retries when another thread changed the atom meanwhile.
+fn swap_cell(c: &RefCell<V>, f: &V, extra: &[V]) -> (V, V) {
+    loop {
+        let old = c.borrow().clone();
+        let mut args = vec![old.clone()];
+        args.extend_from_slice(extra);
+        let new = call(f, &args);
+        let mut g = c.borrow_mut();
+        if identical(&g, &old) {
+            *g = new.clone();
+            return (old, new);
+        }
+    }
+}
+
 pub fn c_swap_B(a: &[V]) -> V {
     match &a[0] {
-        V::Atom(c) => {
-            let old = c.borrow().clone();
-            let mut args = vec![old];
-            args.extend_from_slice(&a[2..]);
-            let new = call(&a[1], &args);
-            *c.borrow_mut() = new.clone();
-            new
-        }
+        V::Atom(c) => swap_cell(c, &a[1], &a[2..]).1,
         _ => fail("swap! expects an atom"),
+    }
+}
+
+pub fn c_swap_vals_B(a: &[V]) -> V {
+    match &a[0] {
+        V::Atom(c) => {
+            let (old, new) = swap_cell(c, &a[1], &a[2..]);
+            vecv(vec![old, new])
+        }
+        _ => fail("swap-vals! expects an atom"),
+    }
+}
+
+pub fn c_reset_vals_B(a: &[V]) -> V {
+    match &a[0] {
+        V::Atom(c) => vecv(vec![c.replace(a[1].clone()), a[1].clone()]),
+        _ => fail("reset-vals! expects an atom"),
+    }
+}
+
+pub fn c_compare_and_set_B(a: &[V]) -> V {
+    match &a[0] {
+        V::Atom(c) => {
+            let mut g = c.borrow_mut();
+            if identical(&g, &a[1]) {
+                *g = a[2].clone();
+                V::Bool(true)
+            } else {
+                V::Bool(false)
+            }
+        }
+        _ => fail("compare-and-set! expects an atom"),
     }
 }
 
@@ -2485,7 +2666,10 @@ pub fn quiet_clj_panics() {
 
 fn cljd_run_main(body: fn(), repl: bool) {
     quiet_clj_panics();
-    if let Err(p) = panic::catch_unwind(AssertUnwindSafe(body)) {
+    if let Err(p) = panic::catch_unwind(AssertUnwindSafe(|| {
+        body();
+        join_threads();
+    })) {
         if p.is::<CljThrow>() {
             let _ = std::io::stdout().flush();
             eprintln!("Uncaught exception: {}", disp(&take_ex()));
@@ -2932,9 +3116,7 @@ pub fn c_expand_macros(args: &[V]) -> V {
 
 type CljdGlobals = std::collections::BTreeMap<String, V>;
 
-thread_local! {
-    static CLJD_REPL_GLOBALS: RefCell<CljdGlobals> = RefCell::new(cljd_load_repl_state());
-}
+static CLJD_REPL_GLOBALS: Global<CljdGlobals> = Global::new(|| RefCell::new(cljd_load_repl_state()));
 
 fn cljd_repl_global(name: &str, initialize: impl FnOnce() -> V) -> V {
     if let Some(value) = CLJD_REPL_GLOBALS.with(|state| state.borrow().get(name).cloned()) {
@@ -3106,7 +3288,7 @@ fn cljd_read_value(bytes: &mut &[u8], atoms: &mut Vec<Rc<RefCell<V>>>) -> Option
 // Functions that take sequences stay eager for vectors, lists, maps and sets,
 // and become lazy when one of their sequence arguments is a lazy seq.
 
-fn lazy_step(f: impl FnOnce() -> Option<(V, V)> + 'static) -> V {
+fn lazy_step(f: impl FnOnce() -> Option<(V, V)> + Send + Sync + 'static) -> V {
     V::Lazy(Rc::new(LazySeq { state: RefCell::new(LazyState::Pending(Box::new(f))) }))
 }
 
@@ -3115,11 +3297,19 @@ fn cons_cell(first: V, rest: V) -> V {
 }
 
 fn force(l: &LazySeq) -> Option<(V, V)> {
-    let pending = {
+    let me = std::thread::current().id();
+    let pending = loop {
         let mut st = l.state.borrow_mut();
         match &*st {
             LazyState::Done(r) => return r.clone(),
-            LazyState::Pending(_) => std::mem::replace(&mut *st, LazyState::Done(None)),
+            LazyState::Pending(_) => break std::mem::replace(&mut *st, LazyState::Realizing(me)),
+            // A seq defined in terms of itself sees the unrealized part as empty.
+            LazyState::Realizing(id) if *id == me => return None,
+            // Another thread is realizing it: wait for the result.
+            LazyState::Realizing(_) => {
+                drop(st);
+                std::thread::yield_now();
+            }
         }
     };
     let LazyState::Pending(f) = pending else { unreachable!() };
@@ -3403,6 +3593,7 @@ pub fn c_realized_Q(a: &[V]) -> V {
             V::Atom(c) => V::Bool(matches!(&*c.borrow(), V::Vector(xs) if truthy(&xs[0]))),
             _ => V::Bool(false),
         },
+        V::Obj(o) if o.kind == ObjKind::Future => V::Bool(cell_state(&obj_field(o, "cell")).0 != "pending"),
         _ => V::Bool(true),
     }
 }
@@ -3610,11 +3801,9 @@ pub fn c_instance_Q(a: &[V]) -> V {
 
 // ---- protocols ------------------------------------------------------------
 
-thread_local! {
-    // (method name, type key) -> implementation
-    static IMPLS: RefCell<std::collections::HashMap<(String, String), V>> =
-        RefCell::new(std::collections::HashMap::new());
-}
+// (method name, type key) -> implementation
+static IMPLS: Global<std::collections::HashMap<(String, String), V>> =
+    Global::new(|| RefCell::new(std::collections::HashMap::new()));
 
 // Names a value answers to when dispatching protocol methods, most specific first.
 fn type_keys(v: &V) -> Vec<String> {
@@ -3716,11 +3905,9 @@ pub fn c_extends_Q(a: &[V]) -> V {
 
 // ---- multimethods and hierarchies -----------------------------------------
 
-thread_local! {
-    static MULTI: RefCell<std::collections::HashMap<String, Vec<(V, V)>>> =
-        RefCell::new(std::collections::HashMap::new());
-    static HIERARCHY: RefCell<Vec<(V, V)>> = RefCell::new(Vec::new());
-}
+static MULTI: Global<std::collections::HashMap<String, Vec<(V, V)>>> =
+    Global::new(|| RefCell::new(std::collections::HashMap::new()));
+static HIERARCHY: Global<Vec<(V, V)>> = Global::new(|| RefCell::new(Vec::new()));
 
 fn isa(child: &V, parent: &V) -> bool {
     if eq(child, parent) {
@@ -4640,14 +4827,16 @@ pub fn c_rt_delay(a: &[V]) -> V {
     obj(ObjKind::Delay, "Delay", vec![(kw("state"), state)], Vec::new(), Vec::new())
 }
 
+// The body runs once, holding the delay's lock (other threads wait).
 fn force_delay(o: &Obj) -> V {
     let V::Atom(c) = obj_field(o, "state") else { return V::Nil };
-    let st = items(&c.borrow());
+    let mut g = c.borrow_mut();
+    let st = items(&g);
     if truthy(&st[0]) {
         return st[1].clone();
     }
     let v = call(&st[1], &[]);
-    *c.borrow_mut() = vecv(vec![V::Bool(true), v.clone()]);
+    *g = vecv(vec![V::Bool(true), v.clone()]);
     v
 }
 
@@ -4662,7 +4851,175 @@ pub fn c_delay_Q(a: &[V]) -> V {
     V::Bool(matches!(&a[0], V::Obj(o) if o.kind == ObjKind::Delay))
 }
 
-// Refs, agents, promises and futures run synchronously on one thread.
+// ---- concurrency ------------------------------------------------------------------
+// Futures and agent actions run on OS threads. A future or promise holds a
+// result cell: [:pending], [:ok value] or [:error exception]. Refs are atoms
+// whose updates run inside dosync, which (like locking) takes one global
+// reentrant lock, so transactions are serialized.
+
+static THREADS: Global<Vec<std::thread::JoinHandle<()>>> = Global::new(|| RefCell::new(Vec::new()));
+
+// Runs f on a new thread with the caller's bindings.
+fn spawn(f: impl FnOnce() + Send + 'static) {
+    let frames = binding_frames();
+    let h = std::thread::spawn(move || {
+        install_binding_frames(frames);
+        f();
+        drop_binding_frames();
+    });
+    THREADS.with(|t| t.borrow_mut().push(h));
+}
+
+// Waits for every thread started by future, send or pmap (called when main
+// returns, as the JVM waits for non-daemon threads).
+pub fn join_threads() {
+    loop {
+        let hs: Vec<_> = THREADS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        if hs.is_empty() {
+            return;
+        }
+        for h in hs {
+            let _ = h.join();
+        }
+    }
+}
+
+fn result_cell() -> V {
+    c_atom(&[vecv(vec![kw("pending")])])
+}
+
+fn cell_state(cell: &V) -> (String, V) {
+    let V::Atom(c) = cell else { return ("ok".into(), V::Nil) };
+    let st = items(&c.borrow());
+    (disp(&c_name(&st[..1])), st.get(1).cloned().unwrap_or(V::Nil))
+}
+
+fn complete(cell: &V, status: &str, v: V) -> bool {
+    let V::Atom(c) = cell else { return false };
+    let mut g = c.borrow_mut();
+    if !matches!(&*g, V::Vector(xs) if eq(&xs[0], &kw("pending"))) {
+        return false;
+    }
+    *g = vecv(vec![kw(status), v]);
+    true
+}
+
+// Waits until the cell is complete or `timeout_ms` passes; None on timeout.
+fn await_cell(cell: &V, timeout_ms: Option<i64>) -> Option<(String, V)> {
+    let start = std::time::Instant::now();
+    let mut pause = 1u64;
+    loop {
+        let (status, v) = cell_state(cell);
+        if status != "pending" {
+            return Some((status, v));
+        }
+        if timeout_ms.is_some_and(|t| start.elapsed().as_millis() as i64 >= t) {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(pause));
+        pause = (pause * 2).min(2000);
+    }
+}
+
+fn pending_obj(class: &str) -> V {
+    obj(ObjKind::Future, class, vec![(kw("cell"), result_cell())], Vec::new(), Vec::new())
+}
+
+fn future_cell(v: &V) -> Option<V> {
+    match v {
+        V::Obj(o) if o.kind == ObjKind::Future => Some(obj_field(o, "cell")),
+        _ => None,
+    }
+}
+
+// (rt-future f) for (future body...), and (future-call f)
+pub fn c_rt_future(a: &[V]) -> V {
+    let fut = pending_obj("Future");
+    let cell = future_cell(&fut).unwrap();
+    let f = a[0].clone();
+    spawn(move || {
+        match catch_clj(|| call(&f, &[])) {
+            Ok(v) => complete(&cell, "ok", v),
+            Err(e) => complete(&cell, "error", e),
+        };
+    });
+    fut
+}
+
+pub fn c_future_call(a: &[V]) -> V {
+    c_rt_future(a)
+}
+
+pub fn c_future_Q(a: &[V]) -> V {
+    V::Bool(matches!(&a[0], V::Obj(o) if o.kind == ObjKind::Future && &*o.class == "Future"))
+}
+
+pub fn c_future_done_Q(a: &[V]) -> V {
+    V::Bool(future_cell(&a[0]).is_some_and(|c| cell_state(&c).0 != "pending"))
+}
+
+// Threads cannot be stopped: a cancelled future's result is discarded.
+pub fn c_future_cancel(a: &[V]) -> V {
+    let Some(cell) = future_cell(&a[0]) else { return V::Bool(false) };
+    V::Bool(complete(&cell, "cancelled", V::Nil))
+}
+
+pub fn c_future_cancelled_Q(a: &[V]) -> V {
+    V::Bool(future_cell(&a[0]).is_some_and(|c| cell_state(&c).0 == "cancelled"))
+}
+
+pub fn c_promise(_a: &[V]) -> V {
+    pending_obj("Promise")
+}
+
+pub fn c_deliver(a: &[V]) -> V {
+    if let Some(cell) = future_cell(&a[0]) {
+        complete(&cell, "ok", a[1].clone());
+    }
+    a[0].clone()
+}
+
+// deref of a future or promise: (deref f) or (deref f timeout-ms default)
+fn deref_pending(o: &Obj, a: &[V]) -> V {
+    let cell = obj_field(o, "cell");
+    let timeout = a.get(1).map(to_i64);
+    match await_cell(&cell, timeout) {
+        None => a.get(2).cloned().unwrap_or(V::Nil),
+        Some((status, v)) => match status.as_str() {
+            "ok" => v,
+            "error" => throw_val(v),
+            _ => throw_val(exception("CancellationException", V::Nil, V::Nil, V::Nil)),
+        },
+    }
+}
+
+// ---- refs and transactions
+
+static TX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    static TX_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// (rt-dosync f) runs f holding the global transaction lock (reentrant).
+pub fn c_rt_dosync(a: &[V]) -> V {
+    let outer = TX_DEPTH.with(|d| d.get()) == 0;
+    let guard = if outer { Some(TX_LOCK.lock().unwrap_or_else(|e| e.into_inner())) } else { None };
+    TX_DEPTH.with(|d| d.set(d.get() + 1));
+    let r = catch_clj(|| call(&a[0], &[]));
+    TX_DEPTH.with(|d| d.set(d.get() - 1));
+    drop(guard);
+    match r {
+        Ok(v) => v,
+        Err(e) => throw_val(e),
+    }
+}
+
+// (rt-locking x f): `locking` uses the same lock.
+pub fn c_rt_locking(a: &[V]) -> V {
+    c_rt_dosync(&a[1..])
+}
+
 pub fn c_ref(a: &[V]) -> V {
     c_atom(a)
 }
@@ -4679,12 +5036,85 @@ pub fn c_ref_set(a: &[V]) -> V {
     c_reset_B(a)
 }
 
-pub fn c_agent(a: &[V]) -> V {
-    c_atom(a)
+pub fn c_ensure(a: &[V]) -> V {
+    c_deref(a)
 }
 
+// ---- agents
+// An agent holds its state, and a queue {:running bool, :q [[f args] ...]}
+// drained in order by one worker thread at a time.
+
+pub fn c_agent(a: &[V]) -> V {
+    obj(
+        ObjKind::Agent,
+        "Agent",
+        vec![
+            (kw("state"), c_atom(&[a[0].clone()])),
+            (kw("queue"), c_atom(&[vecv(vec![V::Bool(false), vecv(Vec::new())])])),
+            (kw("error"), c_atom(&[V::Nil])),
+        ],
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+fn agent_cells(v: &V) -> (V, V, V) {
+    match v {
+        V::Obj(o) if o.kind == ObjKind::Agent => (obj_field(o, "state"), obj_field(o, "queue"), obj_field(o, "error")),
+        _ => fail("expected an agent"),
+    }
+}
+
+fn agent_worker(agent: V) {
+    let (state, queue, error) = agent_cells(&agent);
+    let V::Atom(q) = &queue else { return };
+    loop {
+        let action = {
+            let mut g = q.borrow_mut();
+            let st = items(&g);
+            let mut pending = items(&st[1]);
+            if pending.is_empty() {
+                *g = vecv(vec![V::Bool(false), vecv(Vec::new())]);
+                return;
+            }
+            let action = pending.remove(0);
+            *g = vecv(vec![V::Bool(true), vecv(pending)]);
+            action
+        };
+        if !matches!(c_deref(&[error.clone()]), V::Nil) {
+            continue; // a failed agent drops its actions
+        }
+        let parts = items(&action);
+        let mut args = vec![c_deref(&[state.clone()])];
+        args.extend(items(&parts[1]));
+        match catch_clj(|| call(&parts[0], &args)) {
+            Ok(v) => {
+                c_reset_B(&[state.clone(), v]);
+            }
+            Err(e) => {
+                c_reset_B(&[error.clone(), e]);
+            }
+        }
+    }
+}
+
+// (send agent f args...): queues the action; starts a worker if none runs.
 pub fn c_send(a: &[V]) -> V {
-    c_swap_B(a);
+    let (_, queue, _) = agent_cells(&a[0]);
+    let V::Atom(q) = &queue else { return a[0].clone() };
+    let start = {
+        let mut g = q.borrow_mut();
+        let st = items(&g);
+        let running = truthy(&st[0]);
+        let mut pending = items(&st[1]);
+        pending.push(vecv(vec![a[1].clone(), vecv(a[2..].to_vec())]));
+        *g = vecv(vec![V::Bool(true), vecv(pending)]);
+        !running
+    };
+    if start {
+        let agent = a[0].clone();
+        spawn(move || agent_worker(agent));
+    }
     a[0].clone()
 }
 
@@ -4692,25 +5122,106 @@ pub fn c_send_off(a: &[V]) -> V {
     c_send(a)
 }
 
-pub fn c_agent_await(a: &[V]) -> V {
-    c_deref(a)
+pub fn c_send_via(a: &[V]) -> V {
+    c_send(&a[1..])
 }
 
+// (await agent...) waits until the agents' queues are drained. Given
+// anything else, it is ClojureDart's (await x): the value of a future or
+// promise, or x itself.
 pub fn c_await(a: &[V]) -> V {
-    a.first().cloned().unwrap_or(V::Nil)
+    if !a.iter().any(|x| matches!(x, V::Obj(o) if o.kind == ObjKind::Agent)) {
+        return match a.first() {
+            Some(V::Obj(o)) if o.kind == ObjKind::Future => deref_pending(o, &a[..1]),
+            Some(x) => x.clone(),
+            None => V::Nil,
+        };
+    }
+    for ag in a {
+        let (_, queue, _) = agent_cells(ag);
+        let mut pause = 1u64;
+        while truthy(&items(&c_deref(&[queue.clone()]))[0]) {
+            std::thread::sleep(std::time::Duration::from_micros(pause));
+            pause = (pause * 2).min(2000);
+        }
+    }
+    V::Nil
 }
 
-pub fn c_promise(_a: &[V]) -> V {
-    c_atom(&[V::Nil])
+pub fn c_await_for(a: &[V]) -> V {
+    c_await(&a[1..]);
+    V::Bool(true)
 }
 
-pub fn c_deliver(a: &[V]) -> V {
-    c_reset_B(a);
-    a[0].clone()
+// ClojureDart's (agent-await a): waits for the agent's actions; its value.
+pub fn c_agent_await(a: &[V]) -> V {
+    c_await(a);
+    c_deref(&a[..1])
 }
 
-pub fn c_rt_future(a: &[V]) -> V {
-    c_atom(&[call(&a[0], &[])])
+pub fn c_agent_error(a: &[V]) -> V {
+    c_deref(&[agent_cells(&a[0]).2])
+}
+
+pub fn c_restart_agent(a: &[V]) -> V {
+    let (state, _, error) = agent_cells(&a[0]);
+    c_reset_B(&[error, V::Nil]);
+    c_reset_B(&[state, a[1].clone()])
+}
+
+pub fn c_shutdown_agents(_a: &[V]) -> V {
+    V::Nil
+}
+
+// ---- parallel sequences
+
+fn parallelism() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()) + 2
+}
+
+// Runs the calls in parallel, returning the results in order.
+fn parallel_calls(thunks: Vec<V>) -> Vec<V> {
+    let futs: Vec<V> = thunks.into_iter().map(|t| c_rt_future(&[t])).collect();
+    futs.iter().map(|f| c_deref(&[f.clone()])).collect()
+}
+
+// (pmap f coll...) realizes a window of results ahead, in parallel.
+pub fn c_pmap(a: &[V]) -> V {
+    let f = a[0].clone();
+    let colls: Vec<V> = a[1..].to_vec();
+    pmap_window(f, colls)
+}
+
+fn pmap_window(f: V, colls: Vec<V>) -> V {
+    lazy_step(move || {
+        let mut thunks = Vec::new();
+        let mut cur = colls;
+        'fill: while thunks.len() < parallelism() {
+            let mut firsts = Vec::new();
+            let mut rests = Vec::new();
+            for c in &cur {
+                match seq_step(c) {
+                    Some((x, rest)) => {
+                        firsts.push(x);
+                        rests.push(rest);
+                    }
+                    None => break 'fill,
+                }
+            }
+            let g = f.clone();
+            thunks.push(fnv(move |_| call(&g, &firsts)));
+            cur = rests;
+        }
+        if thunks.is_empty() {
+            return None;
+        }
+        let results = parallel_calls(thunks);
+        seq_step(&lazy_concat(vec![pmap_window(f, cur)], 0, listv(results)))
+    })
+}
+
+pub fn c_pcalls(a: &[V]) -> V {
+    listv(parallel_calls(a.to_vec()))
 }
 
 // ---- more core functions ------------------------------------------------------
@@ -5887,27 +6398,45 @@ pub fn c_distinct_Q(a: &[V]) -> V {
     V::Bool(seq_cow(&setv(a.to_vec())).len() == a.len())
 }
 
-// ---- clojure.spec.alpha (a small subset) -------------------------------------
-// Specs are predicates (functions or sets), registered keywords, or tagged
-// maps built by spec_and, spec_or, spec_keys, spec_nilable and spec_coll_of.
+// ---- clojure.spec.alpha ---------------------------------------------------------
+// A spec is a registered keyword, a predicate (a function or set), or a map
+// tagged with :clojure.spec.alpha/op. The compiler wraps the predicate
+// arguments of spec forms as (rt-spec-pred 'form f), so explanations can show
+// the predicate's source, and generators can be found for named predicates.
+//
+// Supported: def, and, or, nilable, keys (:req :opt :req-un :opt-un), merge,
+// coll-of / every (:kind :count :min-count :max-count :distinct), map-of,
+// tuple, int-in, double-in, spec, cat, alt, *, +, ?, valid?, conform,
+// unform (partly), explain, explain-str, explain-data, assert, fdef, get-spec,
+// form, describe, gen, exercise, with-gen; clojure.spec.gen.alpha sample,
+// generate, elements, return, fmap, such-that, one-of, choose, vector, tuple
+// and the type generators; clojure.spec.test.alpha check.
 
-thread_local! {
-    static SPECS: RefCell<Vec<(V, V)>> = RefCell::new(Vec::new());
+static SPECS: Global<Vec<(V, V)>> = Global::new(|| RefCell::new(Vec::new()));
+
+const SPEC_NS: &str = "clojure.spec.alpha";
+
+fn skw(name: &str) -> V {
+    kw(&format!("{}/{}", SPEC_NS, name))
+}
+
+fn spec_lookup(k: &V) -> Option<V> {
+    SPECS.with(|r| r.borrow().iter().find(|(kk, _)| eq(kk, k)).map(|(_, v)| v.clone()))
 }
 
 fn spec_resolve(spec: &V) -> V {
-    if let V::Kw(_) = spec {
-        if let Some(v) = SPECS.with(|r| r.borrow().iter().find(|(k, _)| eq(k, spec)).map(|(_, v)| v.clone())) {
-            return spec_resolve(&v);
-        }
-        fail(&format!("Unable to resolve spec: {}", pr(spec, true)));
+    match spec {
+        V::Kw(_) | V::Sym(_) => match spec_lookup(spec) {
+            Some(v) => spec_resolve(&v),
+            None => fail(&format!("Unable to resolve spec: {}", pr(spec, true))),
+        },
+        _ => spec.clone(),
     }
-    spec.clone()
 }
 
 fn spec_tag(spec: &V) -> Option<String> {
     match spec {
-        V::Map(_) => match get_in(spec, &kw("clojure.spec.alpha/op")) {
+        V::Map(m) => match m.get(&skw("op")) {
             Some(V::Kw(op)) => Some(op.to_string()),
             _ => None,
         },
@@ -5915,72 +6444,159 @@ fn spec_tag(spec: &V) -> Option<String> {
     }
 }
 
+fn sf(spec: &V, k: &str) -> V {
+    c_get(&[spec.clone(), kw(k)])
+}
+
 fn spec_invalid() -> V {
-    kw("clojure.spec.alpha/invalid")
+    skw("invalid")
+}
+
+fn is_invalid(v: &V) -> bool {
+    eq(v, &spec_invalid())
+}
+
+fn spec_op(op: &str, rest: Vec<V>) -> V {
+    let mut xs = vec![skw("op"), kw(op)];
+    xs.extend(rest);
+    mapv(xs)
+}
+
+const REGEX_OPS: &[&str] = &["cat", "alt", "*", "+", "?"];
+
+fn is_regex_op(spec: &V) -> bool {
+    spec_tag(spec).is_some_and(|t| REGEX_OPS.contains(&t.as_str()))
+}
+
+// (rt-spec-pred 'form f): a predicate with its source form.
+pub fn c_rt_spec_pred(a: &[V]) -> V {
+    match &a[1] {
+        V::Kw(_) => a[1].clone(),
+        v if spec_tag(v).is_some() => a[1].clone(),
+        f => spec_op("pred", vec![kw("form"), a[0].clone(), kw("fn"), f.clone()]),
+    }
+}
+
+fn pred_form(spec: &V) -> V {
+    match spec_tag(spec).as_deref() {
+        Some("pred") => sf(spec, "form"),
+        Some(_) => form_of(spec),
+        None => match spec {
+            V::Kw(_) | V::Set(_) => spec.clone(),
+            _ => sym("fn"),
+        },
+    }
 }
 
 fn spec_conform_value(spec: &V, x: &V) -> V {
     let spec = spec_resolve(spec);
-    let field = |k: &str| c_get(&[spec.clone(), kw(k)]);
+    if is_regex_op(&spec) {
+        if !matches!(x, V::Vector(_) | V::List(_) | V::Lazy(_) | V::Nil) {
+            return spec_invalid();
+        }
+        let xs = items(x);
+        return match re_spec(&spec, &xs, 0).into_iter().find(|(_, n)| *n == xs.len()) {
+            Some((v, _)) => v.unwrap_or_else(|| vecv(Vec::new())),
+            None => spec_invalid(),
+        };
+    }
     match spec_tag(&spec).as_deref() {
+        Some("pred") => {
+            if truthy(&call(&sf(&spec, "fn"), &[x.clone()])) { x.clone() } else { spec_invalid() }
+        }
         Some("and") => {
             let mut cur = x.clone();
-            for p in items(&field("specs")) {
+            for p in items(&sf(&spec, "specs")) {
                 cur = spec_conform_value(&p, &cur);
-                if eq(&cur, &spec_invalid()) {
+                if is_invalid(&cur) {
                     return cur;
                 }
             }
             cur
         }
         Some("or") => {
-            let parts = items(&field("specs"));
-            for pair in parts.chunks(2) {
+            for pair in items(&sf(&spec, "specs")).chunks(2) {
                 let r = spec_conform_value(&pair[1], x);
-                if !eq(&r, &spec_invalid()) {
+                if !is_invalid(&r) {
                     return vecv(vec![pair[0].clone(), r]);
                 }
             }
             spec_invalid()
         }
         Some("nilable") => {
-            if matches!(x, V::Nil) { V::Nil } else { spec_conform_value(&field("spec"), x) }
+            if matches!(x, V::Nil) { V::Nil } else { spec_conform_value(&sf(&spec, "spec"), x) }
         }
+        Some("spec") | Some("with-gen") => spec_conform_value(&sf(&spec, "spec"), x),
         Some("coll-of") => {
-            if !matches!(x, V::Vector(_) | V::List(_) | V::Set(_) | V::Lazy(_) | V::Nil) {
+            if !coll_shape_ok(&spec, x) {
                 return spec_invalid();
             }
+            let mut out = Vec::new();
             for item in items(x) {
-                if eq(&spec_conform_value(&field("spec"), &item), &spec_invalid()) {
+                let r = spec_conform_value(&sf(&spec, "spec"), &item);
+                if is_invalid(&r) {
+                    return r;
+                }
+                out.push(r);
+            }
+            match x {
+                V::Vector(_) => vecv(out),
+                V::Set(_) => setv(out),
+                V::Map(_) => c_into(&[mapv(Vec::new()), vecv(out)]),
+                _ => listv(out),
+            }
+        }
+        Some("map-of") => {
+            let Some(entries) = map_entries(x) else { return spec_invalid() };
+            let mut out = Vec::new();
+            for (k, v) in entries {
+                let ck = spec_conform_value(&sf(&spec, "kspec"), &k);
+                let cv = spec_conform_value(&sf(&spec, "vspec"), &v);
+                if is_invalid(&ck) || is_invalid(&cv) {
+                    return spec_invalid();
+                }
+                out.push(ck);
+                out.push(cv);
+            }
+            mapv(out)
+        }
+        Some("tuple") => {
+            let specs = items(&sf(&spec, "specs"));
+            if !matches!(x, V::Vector(_)) || items(x).len() != specs.len() {
+                return spec_invalid();
+            }
+            let mut out = Vec::new();
+            for (p, item) in specs.iter().zip(items(x)) {
+                let r = spec_conform_value(p, &item);
+                if is_invalid(&r) {
+                    return r;
+                }
+                out.push(r);
+            }
+            vecv(out)
+        }
+        Some("keys") => {
+            if keys_problems(&spec, x, &[], &[], &[]).is_empty() { conform_keys(x) } else { spec_invalid() }
+        }
+        Some("merge") => {
+            for p in items(&sf(&spec, "specs")) {
+                if is_invalid(&spec_conform_value(&p, x)) {
                     return spec_invalid();
                 }
             }
             x.clone()
         }
-        Some("keys") => {
-            if map_entries(x).is_none() {
-                return spec_invalid();
-            }
-            for k in items(&field("req")) {
-                match get_in(x, &k) {
-                    Some(v) => {
-                        let registered = SPECS.with(|r| r.borrow().iter().any(|(kk, _)| eq(kk, &k)));
-                        if registered && eq(&spec_conform_value(&k, &v), &spec_invalid()) {
-                            return spec_invalid();
-                        }
-                    }
-                    None => return spec_invalid(),
-                }
-            }
-            for k in items(&field("opt")) {
-                if let Some(v) = get_in(x, &k) {
-                    let registered = SPECS.with(|r| r.borrow().iter().any(|(kk, _)| eq(kk, &k)));
-                    if registered && eq(&spec_conform_value(&k, &v), &spec_invalid()) {
-                        return spec_invalid();
-                    }
-                }
-            }
-            x.clone()
+        Some("int-in") | Some("double-in") => {
+            let ok = match spec_tag(&spec).as_deref() {
+                Some("int-in") => matches!(x, V::Int(_)),
+                _ => matches!(x, V::Int(_) | V::Float(_)),
+            } && num(x) >= num(&sf(&spec, "min"))
+                && if spec_tag(&spec).as_deref() == Some("int-in") {
+                    num(x) < num(&sf(&spec, "max"))
+                } else {
+                    num(x) <= num(&sf(&spec, "max"))
+                };
+            if ok { x.clone() } else { spec_invalid() }
         }
         _ => {
             if truthy(&call(&spec, &[x.clone()])) { x.clone() } else { spec_invalid() }
@@ -5988,21 +6604,363 @@ fn spec_conform_value(spec: &V, x: &V) -> V {
     }
 }
 
-fn spec_name(spec: &V) -> String {
-    match spec_tag(spec) {
-        Some(op) => op,
-        None => match spec {
-            V::Kw(_) => pr(spec, true),
-            _ => "pred".to_string(),
+// Registered keys of a map conform to their specs.
+fn conform_keys(x: &V) -> V {
+    let Some(entries) = map_entries(x) else { return x.clone() };
+    let mut out = x.clone();
+    for (k, v) in entries {
+        if let V::Kw(_) = k {
+            if spec_lookup(&k).is_some() {
+                out = c_assoc(&[out, k.clone(), spec_conform_value(&k, &v)]);
+            }
+        }
+    }
+    out
+}
+
+fn coll_shape_ok(spec: &V, x: &V) -> bool {
+    if !matches!(x, V::Vector(_) | V::List(_) | V::Set(_) | V::Lazy(_) | V::Map(_) | V::Nil) {
+        return false;
+    }
+    let kind = sf(spec, "kind");
+    if !matches!(kind, V::Nil) && !truthy(&call(&kind, &[x.clone()])) {
+        return false;
+    }
+    let n = items(x).len() as f64;
+    let bound = |k: &str| match sf(spec, k) {
+        V::Nil => None,
+        v => Some(num(&v)),
+    };
+    if bound("count").is_some_and(|c| n != c)
+        || bound("min-count").is_some_and(|c| n < c)
+        || bound("max-count").is_some_and(|c| n > c)
+    {
+        return false;
+    }
+    if truthy(&sf(spec, "distinct")) && !truthy(&c_distinct_Q(&items(x))) && n > 1.0 {
+        return false;
+    }
+    true
+}
+
+// ---- regex ops over a sequence. Each result is (conformed, next index); a
+// None conformed value means the op matched nothing and adds no key.
+
+fn re_spec(spec: &V, xs: &[V], i: usize) -> Vec<(Option<V>, usize)> {
+    let spec = spec_resolve(spec);
+    match spec_tag(&spec).as_deref() {
+        Some("cat") => {
+            let parts = items(&sf(&spec, "specs"));
+            let mut states: Vec<(Vec<V>, usize)> = vec![(Vec::new(), i)];
+            for pair in parts.chunks(2) {
+                let mut next = Vec::new();
+                for (acc, at) in &states {
+                    for (v, n) in re_spec(&pair[1], xs, *at) {
+                        let mut acc2 = acc.clone();
+                        if let Some(v) = v {
+                            acc2.push(pair[0].clone());
+                            acc2.push(v);
+                        }
+                        next.push((acc2, n));
+                    }
+                }
+                states = next;
+                if states.is_empty() {
+                    break;
+                }
+            }
+            states.into_iter().map(|(acc, n)| (Some(mapv(acc)), n)).collect()
+        }
+        Some("alt") => {
+            let mut out = Vec::new();
+            for pair in items(&sf(&spec, "specs")).chunks(2) {
+                for (v, n) in re_spec(&pair[1], xs, i) {
+                    out.push((Some(vecv(vec![pair[0].clone(), v.unwrap_or(V::Nil)])), n));
+                }
+            }
+            out
+        }
+        Some(op @ ("*" | "+")) => {
+            // Greedy: longer matches first.
+            let inner = sf(&spec, "spec");
+            let mut out = Vec::new();
+            re_repeat(&inner, xs, i, Vec::new(), &mut out);
+            out.reverse();
+            out.into_iter()
+                .filter(|(acc, _)| op == "*" || !acc.is_empty())
+                .map(|(acc, n)| (if acc.is_empty() { None } else { Some(vecv(acc)) }, n))
+                .collect()
+        }
+        Some("?") => {
+            let mut out: Vec<(Option<V>, usize)> = re_spec(&sf(&spec, "spec"), xs, i);
+            out.push((None, i));
+            out
+        }
+        _ => match xs.get(i) {
+            Some(x) => {
+                let r = spec_conform_value(&spec, x);
+                if is_invalid(&r) { Vec::new() } else { vec![(Some(r), i + 1)] }
+            }
+            None => Vec::new(),
         },
     }
 }
 
-fn spec_op(op: &str, rest: Vec<V>) -> V {
-    let mut xs = vec![kw("clojure.spec.alpha/op"), kw(op)];
-    xs.extend(rest);
+fn re_repeat(inner: &V, xs: &[V], i: usize, acc: Vec<V>, out: &mut Vec<(Vec<V>, usize)>) {
+    out.push((acc.clone(), i));
+    for (v, n) in re_spec(inner, xs, i) {
+        if n > i {
+            let mut acc2 = acc.clone();
+            acc2.push(v.unwrap_or(V::Nil));
+            re_repeat(inner, xs, n, acc2, out);
+        }
+    }
+}
+
+// ---- explain
+
+fn problem(path: &[V], pred: V, val: &V, via: &[V], inn: &[V], reason: Option<&str>) -> V {
+    let mut xs = vec![
+        kw("path"),
+        vecv(path.to_vec()),
+        kw("pred"),
+        pred,
+        kw("val"),
+        val.clone(),
+        kw("via"),
+        vecv(via.to_vec()),
+        kw("in"),
+        vecv(inn.to_vec()),
+    ];
+    if let Some(r) = reason {
+        xs.push(kw("reason"));
+        xs.push(s(r));
+    }
     mapv(xs)
 }
+
+fn with(xs: &[V], x: V) -> Vec<V> {
+    let mut out = xs.to_vec();
+    out.push(x);
+    out
+}
+
+fn explain_problems(spec: &V, x: &V, path: &[V], via: &[V], inn: &[V]) -> Vec<V> {
+    let via = match spec {
+        V::Kw(_) => with(via, spec.clone()),
+        _ => via.to_vec(),
+    };
+    let spec = spec_resolve(spec);
+    if !is_invalid(&spec_conform_value(&spec, x)) {
+        return Vec::new();
+    }
+    if is_regex_op(&spec) {
+        if !matches!(x, V::Vector(_) | V::List(_) | V::Lazy(_) | V::Nil) {
+            return vec![problem(path, sym("clojure.core/sequential?"), x, &via, inn, None)];
+        }
+        let xs = items(x);
+        let best = re_spec(&spec, &xs, 0).into_iter().map(|(_, n)| n).max();
+        return match best {
+            Some(n) if n < xs.len() => {
+                vec![problem(path, form_of(&spec), &xs[n], &via, &with(inn, V::Int(n as i64)), Some("Extra input"))]
+            }
+            _ => re_explain(&spec, &xs, 0, path, &via, inn),
+        };
+    }
+    match spec_tag(&spec).as_deref() {
+        Some("and") => {
+            let mut cur = x.clone();
+            for p in items(&sf(&spec, "specs")) {
+                let r = spec_conform_value(&p, &cur);
+                if is_invalid(&r) {
+                    return explain_problems(&p, &cur, path, &via, inn);
+                }
+                cur = r;
+            }
+            Vec::new()
+        }
+        Some("or") => items(&sf(&spec, "specs"))
+            .chunks(2)
+            .flat_map(|pair| explain_problems(&pair[1], x, &with(path, pair[0].clone()), &via, inn))
+            .collect(),
+        Some("nilable") => {
+            let mut ps = explain_problems(&sf(&spec, "spec"), x, &with(path, skw("pred")), &via, inn);
+            ps.push(problem(&with(path, skw("nil")), sym("nil?"), x, &via, inn, None));
+            ps
+        }
+        Some("spec") | Some("with-gen") => explain_problems(&sf(&spec, "spec"), x, path, &via, inn),
+        Some("coll-of") => {
+            if !coll_shape_ok(&spec, x) {
+                return vec![problem(path, form_of(&spec), x, &via, inn, None)];
+            }
+            let mut out = Vec::new();
+            for (i, item) in items(x).iter().enumerate() {
+                out.extend(explain_problems(&sf(&spec, "spec"), item, path, &via, &with(inn, V::Int(i as i64))));
+            }
+            out
+        }
+        Some("map-of") => match map_entries(x) {
+            None => vec![problem(path, sym("clojure.core/map?"), x, &via, inn, None)],
+            Some(entries) => {
+                let mut out = Vec::new();
+                for (k, v) in entries {
+                    out.extend(explain_problems(&sf(&spec, "kspec"), &k, path, &via, &with(&with(inn, k.clone()), V::Int(0))));
+                    out.extend(explain_problems(&sf(&spec, "vspec"), &v, path, &via, &with(&with(inn, k.clone()), V::Int(1))));
+                }
+                out
+            }
+        },
+        Some("tuple") => {
+            let specs = items(&sf(&spec, "specs"));
+            let xs = items(x);
+            if !matches!(x, V::Vector(_)) || xs.len() != specs.len() {
+                let pred = sym(&format!("(clojure.core/= (clojure.core/count %) {})", specs.len()));
+                return vec![problem(path, pred, x, &via, inn, None)];
+            }
+            let mut out = Vec::new();
+            for (i, (p, item)) in specs.iter().zip(xs.iter()).enumerate() {
+                let i = V::Int(i as i64);
+                out.extend(explain_problems(p, item, &with(path, i.clone()), &via, &with(inn, i)));
+            }
+            out
+        }
+        Some("keys") => keys_problems(&spec, x, path, &via, inn),
+        Some("merge") => items(&sf(&spec, "specs")).iter().flat_map(|p| explain_problems(p, x, path, &via, inn)).collect(),
+        _ => vec![problem(path, pred_form(&spec), x, &via, inn, None)],
+    }
+}
+
+fn re_explain(spec: &V, xs: &[V], i: usize, path: &[V], via: &[V], inn: &[V]) -> Vec<V> {
+    let spec = spec_resolve(spec);
+    match spec_tag(&spec).as_deref() {
+        Some("cat") => {
+            let mut at = i;
+            for pair in items(&sf(&spec, "specs")).chunks(2) {
+                let path2 = with(path, pair[0].clone());
+                match re_spec(&pair[1], xs, at).into_iter().map(|(_, n)| n).max() {
+                    Some(n) => at = n,
+                    None => {
+                        if at >= xs.len() {
+                            return vec![problem(&path2, pred_form(&spec_resolve(&pair[1])), &listv(Vec::new()), via, inn, Some("Insufficient input"))];
+                        }
+                        return re_explain(&pair[1], xs, at, &path2, via, inn);
+                    }
+                }
+            }
+            Vec::new()
+        }
+        Some("alt") => items(&sf(&spec, "specs"))
+            .chunks(2)
+            .flat_map(|pair| re_explain(&pair[1], xs, i, &with(path, pair[0].clone()), via, inn))
+            .collect(),
+        Some("*") | Some("+") | Some("?") => re_explain(&sf(&spec, "spec"), xs, i, path, via, inn),
+        _ => match xs.get(i) {
+            Some(x) => explain_problems(&spec, x, path, via, &with(inn, V::Int(i as i64))),
+            None => vec![problem(path, pred_form(&spec), &listv(Vec::new()), via, inn, Some("Insufficient input"))],
+        },
+    }
+}
+
+fn keys_problems(spec: &V, x: &V, path: &[V], via: &[V], inn: &[V]) -> Vec<V> {
+    let Some(_) = map_entries(x) else {
+        return vec![problem(path, sym("clojure.core/map?"), x, via, inn, None)];
+    };
+    let mut out = Vec::new();
+    let unq = |k: &V| kw(&disp(&c_name(&[k.clone()])));
+    for (field, unqualified, required) in [("req", false, true), ("req-un", true, true), ("opt", false, false), ("opt-un", true, false)] {
+        for k in items(&sf(spec, field)) {
+            let key = if unqualified { unq(&k) } else { k.clone() };
+            match get_in(x, &key) {
+                Some(v) => {
+                    if spec_lookup(&k).is_some() {
+                        out.extend(explain_problems(&k, &v, &with(path, key.clone()), via, &with(inn, key.clone())));
+                    }
+                }
+                None if required => {
+                    let pred = sym(&format!("(clojure.core/fn [%] (clojure.core/contains? % {}))", pr(&key, true)));
+                    out.push(problem(path, pred, x, via, inn, None));
+                }
+                None => {}
+            }
+        }
+    }
+    // Other registered keys present in the map are checked too.
+    if let Some(entries) = map_entries(x) {
+        let listed: Vec<V> = ["req", "opt"].iter().flat_map(|f| items(&sf(spec, f))).collect();
+        for (k, v) in entries {
+            if matches!(k, V::Kw(_)) && spec_lookup(&k).is_some() && !listed.iter().any(|l| eq(l, &k)) {
+                out.extend(explain_problems(&k, &v, &with(path, k.clone()), via, &with(inn, k.clone())));
+            }
+        }
+    }
+    out
+}
+
+pub fn spec_explain_data(a: &[V]) -> V {
+    let problems = explain_problems(&a[0], &a[1], &[], &[], &[]);
+    if problems.is_empty() {
+        return V::Nil;
+    }
+    mapv(vec![skw("problems"), vecv(problems), skw("spec"), a[0].clone(), skw("value"), a[1].clone()])
+}
+
+fn explain_text(data: &V) -> String {
+    if matches!(data, V::Nil) {
+        return "Success!\n".to_string();
+    }
+    let mut out = String::new();
+    for p in items(&c_get(&[data.clone(), skw("problems")])) {
+        let g = |k: &str| c_get(&[p.clone(), kw(k)]);
+        let mut line = format!("{} - failed: ", pr(&g("val"), true));
+        line.push_str(&match g("reason") {
+            V::Nil => pr(&g("pred"), true),
+            r => disp(&r),
+        });
+        if let V::Vector(inn) = g("in") {
+            if !inn.is_empty() {
+                line.push_str(&format!(" in: {}", pr(&g("in"), true)));
+            }
+        }
+        if let V::Vector(at) = g("path") {
+            if !at.is_empty() {
+                line.push_str(&format!(" at: {}", pr(&g("path"), true)));
+            }
+        }
+        if let V::Vector(via) = g("via") {
+            if let Some(last) = via.last() {
+                line.push_str(&format!(" spec: {}", pr(last, true)));
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn spec_explain_str(a: &[V]) -> V {
+    s(&explain_text(&spec_explain_data(a)))
+}
+
+pub fn spec_explain(a: &[V]) -> V {
+    print!("{}", explain_text(&spec_explain_data(a)));
+    V::Nil
+}
+
+pub fn spec_explain_printer(a: &[V]) -> V {
+    print!("{}", explain_text(&a[0]));
+    V::Nil
+}
+
+pub fn spec_assert(a: &[V]) -> V {
+    if truthy(&spec_valid_Q(a)) {
+        return a[1].clone();
+    }
+    let data = spec_explain_data(a);
+    let msg = format!("Spec assertion failed\n{}", explain_text(&data));
+    throw_val(c_ex_info(&[s(&msg), c_assoc(&[data, skw("failure"), kw("assertion-failed")])]))
+}
+
+// ---- constructors
 
 pub fn spec_def(a: &[V]) -> V {
     SPECS.with(|r| {
@@ -6013,6 +6971,14 @@ pub fn spec_def(a: &[V]) -> V {
         }
     });
     a[0].clone()
+}
+
+pub fn spec_get_spec(a: &[V]) -> V {
+    spec_lookup(&a[0]).unwrap_or(V::Nil)
+}
+
+pub fn spec_spec(a: &[V]) -> V {
+    spec_op("spec", vec![kw("spec"), a[0].clone()])
 }
 
 pub fn spec_and(a: &[V]) -> V {
@@ -6027,45 +6993,560 @@ pub fn spec_nilable(a: &[V]) -> V {
     spec_op("nilable", vec![kw("spec"), a[0].clone()])
 }
 
+fn coll_spec(a: &[V]) -> V {
+    let mut xs = vec![kw("spec"), a[0].clone()];
+    xs.extend(a[1..].iter().cloned());
+    spec_op("coll-of", xs)
+}
+
 pub fn spec_coll_of(a: &[V]) -> V {
-    spec_op("coll-of", vec![kw("spec"), a[0].clone()])
+    coll_spec(a)
+}
+
+pub fn spec_every(a: &[V]) -> V {
+    coll_spec(a)
+}
+
+pub fn spec_map_of(a: &[V]) -> V {
+    let mut xs = vec![kw("kspec"), a[0].clone(), kw("vspec"), a[1].clone()];
+    xs.extend(a[2..].iter().cloned());
+    spec_op("map-of", xs)
+}
+
+pub fn spec_tuple(a: &[V]) -> V {
+    spec_op("tuple", vec![kw("specs"), vecv(a.to_vec())])
 }
 
 pub fn spec_keys(a: &[V]) -> V {
     let opts = mapv(a.to_vec());
-    let get = |k: &str| {
-        let mut out = items(&c_get(&[opts.clone(), kw(k)]));
-        out.extend(items(&c_get(&[opts.clone(), kw(&format!("{}-un", k))])));
-        vecv(out)
+    let get = |k: &str| vecv(items(&c_get(&[opts.clone(), kw(k)])));
+    spec_op(
+        "keys",
+        vec![kw("req"), get("req"), kw("opt"), get("opt"), kw("req-un"), get("req-un"), kw("opt-un"), get("opt-un")],
+    )
+}
+
+pub fn spec_merge(a: &[V]) -> V {
+    spec_op("merge", vec![kw("specs"), vecv(a.to_vec())])
+}
+
+pub fn spec_int_in(a: &[V]) -> V {
+    spec_op("int-in", vec![kw("min"), a[0].clone(), kw("max"), a[1].clone()])
+}
+
+pub fn spec_double_in(a: &[V]) -> V {
+    let opts = mapv(a.to_vec());
+    let get = |k: &str, d: f64| match c_get(&[opts.clone(), kw(k)]) {
+        V::Nil => V::Float(d),
+        v => v,
     };
-    spec_op("keys", vec![kw("req"), get("req"), kw("opt"), get("opt")])
+    spec_op("double-in", vec![kw("min"), get("min", -1e9), kw("max"), get("max", 1e9)])
+}
+
+pub fn spec_cat(a: &[V]) -> V {
+    spec_op("cat", vec![kw("specs"), vecv(a.to_vec())])
+}
+
+pub fn spec_alt(a: &[V]) -> V {
+    spec_op("alt", vec![kw("specs"), vecv(a.to_vec())])
+}
+
+pub fn spec__ST(a: &[V]) -> V {
+    spec_op("*", vec![kw("spec"), a[0].clone()])
+}
+
+pub fn spec__PL(a: &[V]) -> V {
+    spec_op("+", vec![kw("spec"), a[0].clone()])
+}
+
+pub fn spec__Q(a: &[V]) -> V {
+    spec_op("?", vec![kw("spec"), a[0].clone()])
+}
+
+// (s/with-gen spec gen-fn)
+pub fn spec_with_gen(a: &[V]) -> V {
+    spec_op("with-gen", vec![kw("spec"), a[0].clone(), kw("gen"), a[1].clone()])
+}
+
+// (rt-spec-fdef 'f f :args spec :ret spec :fn spec)
+pub fn c_rt_spec_fdef(a: &[V]) -> V {
+    let mut xs = vec![kw("var"), a[1].clone(), kw("name"), a[0].clone()];
+    xs.extend(a[2..].iter().cloned());
+    let fspec = spec_op("fspec", xs);
+    spec_def(&[a[0].clone(), fspec]);
+    a[0].clone()
 }
 
 pub fn spec_valid_Q(a: &[V]) -> V {
-    V::Bool(!eq(&spec_conform_value(&a[0], &a[1]), &spec_invalid()))
+    V::Bool(!is_invalid(&spec_conform_value(&a[0], &a[1])))
 }
 
 pub fn spec_conform(a: &[V]) -> V {
     spec_conform_value(&a[0], &a[1])
 }
 
-pub fn spec_explain_str(a: &[V]) -> V {
-    if truthy(&spec_valid_Q(a)) {
-        return s("Success!\n");
-    }
+pub fn spec_unform(a: &[V]) -> V {
     let spec = spec_resolve(&a[0]);
-    s(&format!("{} - failed: {}\n", pr(&a[1], true), spec_name(&spec)))
-}
-
-pub fn spec_explain(a: &[V]) -> V {
-    print!("{}", disp(&spec_explain_str(a)));
-    V::Nil
-}
-
-pub fn spec_assert(a: &[V]) -> V {
-    if truthy(&spec_valid_Q(a)) {
-        a[1].clone()
-    } else {
-        throw_val(c_ex_info(&[spec_explain_str(a), V::Nil]))
+    match (spec_tag(&spec).as_deref(), &a[1]) {
+        (Some("or") | Some("alt"), V::Vector(kv)) if kv.len() == 2 => kv[1].clone(),
+        _ => a[1].clone(),
     }
+}
+
+pub fn spec_invalid_Q(a: &[V]) -> V {
+    V::Bool(is_invalid(&a[0]))
+}
+
+pub fn spec_spec_Q(a: &[V]) -> V {
+    V::Bool(spec_tag(&a[0]).is_some())
+}
+
+// The source form of a spec, as s/form returns it.
+fn form_of(spec: &V) -> V {
+    let q = |n: &str| sym(&format!("{}/{}", SPEC_NS, n));
+    let forms = |k: &str| items(&sf(spec, k)).iter().map(|p| match p {
+        V::Kw(_) => p.clone(),
+        _ => pred_form(p),
+    }).collect::<Vec<_>>();
+    let tagged = |k: &str| items(&sf(spec, k)).chunks(2).flat_map(|c| [c[0].clone(), pred_form(&c[1])]).collect::<Vec<_>>();
+    let one = |k: &str| pred_form(&sf(spec, k));
+    let out = |head: &str, rest: Vec<V>| {
+        let mut xs = vec![q(head)];
+        xs.extend(rest);
+        listv(xs)
+    };
+    match spec_tag(spec).as_deref() {
+        Some("pred") => sf(spec, "form"),
+        Some(op @ ("and" | "merge" | "tuple")) => out(op, forms("specs")),
+        Some(op @ ("or" | "cat" | "alt")) => out(op, tagged("specs")),
+        Some(op @ ("nilable" | "*" | "+" | "?" | "spec")) => out(op, vec![one("spec")]),
+        Some("coll-of") => out("coll-of", vec![one("spec")]),
+        Some("map-of") => out("map-of", vec![one("kspec"), one("vspec")]),
+        Some("int-in") => out("int-in", vec![sf(spec, "min"), sf(spec, "max")]),
+        Some("double-in") => out("double-in", vec![kw("min"), sf(spec, "min"), kw("max"), sf(spec, "max")]),
+        Some("keys") => {
+            let mut rest = Vec::new();
+            for k in ["req", "opt", "req-un", "opt-un"] {
+                let ks = items(&sf(spec, k));
+                if !ks.is_empty() {
+                    rest.push(kw(k));
+                    rest.push(vecv(ks));
+                }
+            }
+            out("keys", rest)
+        }
+        Some("fspec") => {
+            let mut rest = Vec::new();
+            for k in ["args", "ret", "fn"] {
+                if !matches!(sf(spec, k), V::Nil) {
+                    rest.push(kw(k));
+                    rest.push(one(k));
+                }
+            }
+            out("fspec", rest)
+        }
+        Some("with-gen") => one("spec"),
+        _ => match spec {
+            V::Kw(_) => spec.clone(),
+            other => pred_form(other),
+        },
+    }
+}
+
+pub fn spec_form(a: &[V]) -> V {
+    match &a[0] {
+        V::Kw(_) | V::Sym(_) => form_of(&spec_resolve(&a[0])),
+        other => form_of(other),
+    }
+}
+
+pub fn spec_describe(a: &[V]) -> V {
+    // Like s/abbrev: names without their namespaces.
+    fn abbrev(v: &V) -> V {
+        match v {
+            V::Sym(x) => sym(x.rsplit('/').next().unwrap_or(x)),
+            V::List(xs) => listv(xs.iter().map(abbrev).collect()),
+            V::Vector(xs) => vecv(xs.iter().map(abbrev).collect()),
+            other => other.clone(),
+        }
+    }
+    abbrev(&spec_form(a))
+}
+
+// ---- generators (clojure.spec.gen.alpha)
+// A generator is a map {:clojure.spec.alpha/op :gen, :f (fn [] value)}.
+
+fn gen_of(f: impl Fn() -> V + Send + Sync + 'static) -> V {
+    spec_op("gen", vec![kw("f"), fnv(move |_| f())])
+}
+
+fn gen_run(g: &V) -> V {
+    match spec_tag(g).as_deref() {
+        Some("gen") => call(&sf(g, "f"), &[]),
+        _ => fail("not a generator"),
+    }
+}
+
+fn rand_below(n: u64) -> u64 {
+    if n == 0 { 0 } else { next_random() % n }
+}
+
+fn rand_int(lo: i64, hi: i64) -> i64 {
+    if hi <= lo { lo } else { lo + rand_below((hi - lo) as u64 + 1) as i64 }
+}
+
+fn rand_string() -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    (0..rand_below(8)).map(|_| CHARS[rand_below(CHARS.len() as u64) as usize] as char).collect()
+}
+
+// A value for a named predicate, or None when there is no generator for it.
+fn gen_for_pred(name: &str) -> Option<V> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    Some(match base {
+        "int?" | "integer?" | "number?" => V::Int(rand_int(-1000, 1000)),
+        "pos-int?" | "pos?" => V::Int(rand_int(1, 1000)),
+        "nat-int?" => V::Int(rand_int(0, 1000)),
+        "neg-int?" | "neg?" => V::Int(rand_int(-1000, -1)),
+        "zero?" => V::Int(0),
+        "even?" => V::Int(rand_int(-500, 500) * 2),
+        "odd?" => V::Int(rand_int(-500, 500) * 2 + 1),
+        "double?" | "float?" => V::Float((next_random() >> 11) as f64 / (1u64 << 53) as f64 * 2000.0 - 1000.0),
+        "string?" => s(&rand_string()),
+        "keyword?" | "simple-keyword?" => kw(&format!("k{}", rand_string())),
+        "symbol?" | "simple-symbol?" => sym(&format!("s{}", rand_string())),
+        "boolean?" => V::Bool(rand_below(2) == 1),
+        "true?" => V::Bool(true),
+        "false?" => V::Bool(false),
+        "nil?" => V::Nil,
+        "char?" => V::Char((b'a' + rand_below(26) as u8) as char),
+        "any?" | "some?" => match rand_below(4) {
+            0 => V::Int(rand_int(-100, 100)),
+            1 => s(&rand_string()),
+            2 => kw(&format!("k{}", rand_string())),
+            _ => V::Bool(true),
+        },
+        "map?" => mapv(Vec::new()),
+        "vector?" | "coll?" | "sequential?" | "seqable?" => vecv((0..rand_below(5)).map(|_| V::Int(rand_int(-100, 100))).collect()),
+        "set?" => setv((0..rand_below(5)).map(|_| V::Int(rand_int(-100, 100))).collect()),
+        "list?" | "seq?" => listv((0..rand_below(5)).map(|_| V::Int(rand_int(-100, 100))).collect()),
+        _ => return None,
+    })
+}
+
+fn gen_count(spec: &V) -> usize {
+    let bound = |k: &str| match sf(spec, k) {
+        V::Nil => None,
+        v => Some(to_i64(&v).max(0) as usize),
+    };
+    if let Some(c) = bound("count") {
+        return c;
+    }
+    let lo = bound("min-count").unwrap_or(0);
+    let hi = bound("max-count").unwrap_or(lo + 8).max(lo);
+    rand_int(lo as i64, hi as i64) as usize
+}
+
+fn gen_value(spec: &V, depth: usize) -> V {
+    if depth > 30 {
+        fail("Unable to construct gen: spec is too deeply recursive");
+    }
+    let spec = spec_resolve(spec);
+    if let V::Set(xs) = &spec {
+        let all: Vec<V> = xs.iter().cloned().collect();
+        return all.get(rand_below(all.len() as u64) as usize).cloned().unwrap_or(V::Nil);
+    }
+    if is_regex_op(&spec) {
+        return listv(gen_regex(&spec, depth));
+    }
+    match spec_tag(&spec).as_deref() {
+        Some("pred") => {
+            let form = sf(&spec, "form");
+            if let V::Set(_) = form {
+                return gen_value(&sf(&spec, "fn"), depth);
+            }
+            match gen_for_pred(&disp(&form)) {
+                Some(v) => v,
+                None => fail(&format!("Unable to construct gen at: [] for: {}", pr(&form, true))),
+            }
+        }
+        Some("with-gen") => gen_run(&call(&sf(&spec, "gen"), &[])),
+        Some("and") => {
+            let parts = items(&sf(&spec, "specs"));
+            for _ in 0..100 {
+                let v = gen_value(&parts[0], depth + 1);
+                if !is_invalid(&spec_conform_value(&spec, &v)) {
+                    return v;
+                }
+            }
+            fail(&format!("Couldn't satisfy such-that predicate after 100 tries: {}", pr(&form_of(&spec), true)))
+        }
+        Some("or") => {
+            let parts = items(&sf(&spec, "specs"));
+            let n = parts.len() / 2;
+            gen_value(&parts[2 * rand_below(n as u64) as usize + 1], depth + 1)
+        }
+        Some("nilable") => {
+            if rand_below(10) == 0 { V::Nil } else { gen_value(&sf(&spec, "spec"), depth + 1) }
+        }
+        Some("spec") => gen_value(&sf(&spec, "spec"), depth + 1),
+        Some("coll-of") => {
+            let n = gen_count(&spec);
+            let kind = sf(&spec, "kind");
+            let into = sf(&spec, "into");
+            let distinct = truthy(&sf(&spec, "distinct"));
+            let mut xs: Vec<V> = Vec::new();
+            let mut tries = 0;
+            while xs.len() < n && tries < n * 20 + 20 {
+                tries += 1;
+                let v = gen_value(&sf(&spec, "spec"), depth + 1);
+                if !distinct || !xs.iter().any(|x| eq(x, &v)) {
+                    xs.push(v);
+                }
+            }
+            let probe = |f: &V| truthy(&call(f, &[setv(Vec::new())]));
+            if matches!(into, V::Set(_)) || (!matches!(kind, V::Nil) && probe(&kind)) {
+                setv(xs)
+            } else if matches!(into, V::List(_)) {
+                listv(xs)
+            } else {
+                vecv(xs)
+            }
+        }
+        Some("map-of") => {
+            let n = gen_count(&spec);
+            let mut kvs = Vec::new();
+            for _ in 0..n {
+                kvs.push(gen_value(&sf(&spec, "kspec"), depth + 1));
+                kvs.push(gen_value(&sf(&spec, "vspec"), depth + 1));
+            }
+            mapv(kvs)
+        }
+        Some("tuple") => vecv(items(&sf(&spec, "specs")).iter().map(|p| gen_value(p, depth + 1)).collect()),
+        Some("keys") => {
+            let mut kvs = Vec::new();
+            for (field, unq, always) in [("req", false, true), ("req-un", true, true), ("opt", false, false), ("opt-un", true, false)] {
+                for k in items(&sf(&spec, field)) {
+                    if always || rand_below(2) == 0 {
+                        let key = if unq { kw(&disp(&c_name(&[k.clone()]))) } else { k.clone() };
+                        kvs.push(key);
+                        kvs.push(gen_value(&k, depth + 1));
+                    }
+                }
+            }
+            mapv(kvs)
+        }
+        Some("merge") => items(&sf(&spec, "specs"))
+            .iter()
+            .fold(mapv(Vec::new()), |m, p| c_merge(&[m, gen_value(p, depth + 1)])),
+        Some("int-in") => V::Int(rand_int(to_i64(&sf(&spec, "min")), to_i64(&sf(&spec, "max")) - 1)),
+        Some("double-in") => {
+            let (lo, hi) = (num(&sf(&spec, "min")), num(&sf(&spec, "max")));
+            V::Float(lo + (next_random() >> 11) as f64 / (1u64 << 53) as f64 * (hi - lo))
+        }
+        _ => match &spec {
+            V::Fn(_) => fail("Unable to construct gen for a predicate function without a name"),
+            other => fail(&format!("Unable to construct gen for: {}", pr(other, true))),
+        },
+    }
+}
+
+fn gen_regex(spec: &V, depth: usize) -> Vec<V> {
+    let spec = spec_resolve(spec);
+    match spec_tag(&spec).as_deref() {
+        Some("cat") => items(&sf(&spec, "specs")).chunks(2).flat_map(|c| gen_regex(&c[1], depth + 1)).collect(),
+        Some("alt") => {
+            let parts = items(&sf(&spec, "specs"));
+            gen_regex(&parts[2 * rand_below((parts.len() / 2) as u64) as usize + 1], depth + 1)
+        }
+        Some(op @ ("*" | "+" | "?")) => {
+            let n = match op {
+                "*" => rand_below(5),
+                "+" => 1 + rand_below(4),
+                _ => rand_below(2),
+            };
+            (0..n).flat_map(|_| gen_regex(&sf(&spec, "spec"), depth + 1)).collect()
+        }
+        _ => vec![gen_value(&spec, depth + 1)],
+    }
+}
+
+pub fn spec_gen(a: &[V]) -> V {
+    let spec = a[0].clone();
+    gen_of(move || gen_value(&spec, 0))
+}
+
+pub fn spec_exercise(a: &[V]) -> V {
+    let n = a.get(1).map_or(10, to_i64);
+    listv((0..n).map(|_| {
+        let v = gen_value(&a[0], 0);
+        vecv(vec![v.clone(), spec_conform_value(&a[0], &v)])
+    }).collect())
+}
+
+pub fn gen_generate(a: &[V]) -> V {
+    gen_run(&a[0])
+}
+
+pub fn gen_sample(a: &[V]) -> V {
+    let n = a.get(1).map_or(10, to_i64);
+    listv((0..n).map(|_| gen_run(&a[0])).collect())
+}
+
+pub fn gen_return(a: &[V]) -> V {
+    let v = a[0].clone();
+    gen_of(move || v.clone())
+}
+
+pub fn gen_elements(a: &[V]) -> V {
+    let xs = items(&a[0]);
+    gen_of(move || xs.get(rand_below(xs.len() as u64) as usize).cloned().unwrap_or(V::Nil))
+}
+
+pub fn gen_one_of(a: &[V]) -> V {
+    let gs = items(&a[0]);
+    gen_of(move || gen_run(&gs[rand_below(gs.len() as u64) as usize]))
+}
+
+pub fn gen_fmap(a: &[V]) -> V {
+    let (f, g) = (a[0].clone(), a[1].clone());
+    gen_of(move || call(&f, &[gen_run(&g)]))
+}
+
+pub fn gen_such_that(a: &[V]) -> V {
+    let (p, g) = (a[0].clone(), a[1].clone());
+    gen_of(move || {
+        for _ in 0..100 {
+            let v = gen_run(&g);
+            if truthy(&call(&p, &[v.clone()])) {
+                return v;
+            }
+        }
+        fail("Couldn't satisfy such-that predicate after 100 tries.")
+    })
+}
+
+pub fn gen_choose(a: &[V]) -> V {
+    let (lo, hi) = (to_i64(&a[0]), to_i64(&a[1]));
+    gen_of(move || V::Int(rand_int(lo, hi)))
+}
+
+pub fn gen_vector(a: &[V]) -> V {
+    let g = a[0].clone();
+    let (lo, hi) = match a.len() {
+        1 => (0, 8),
+        2 => (to_i64(&a[1]), to_i64(&a[1])),
+        _ => (to_i64(&a[1]), to_i64(&a[2])),
+    };
+    gen_of(move || vecv((0..rand_int(lo, hi)).map(|_| gen_run(&g)).collect()))
+}
+
+pub fn gen_tuple(a: &[V]) -> V {
+    let gs = a.to_vec();
+    gen_of(move || vecv(gs.iter().map(gen_run).collect()))
+}
+
+fn pred_gen(name: &'static str) -> V {
+    gen_of(move || gen_for_pred(name).unwrap_or(V::Nil))
+}
+
+pub fn gen_int(_a: &[V]) -> V {
+    pred_gen("int?")
+}
+
+pub fn gen_large_integer(_a: &[V]) -> V {
+    gen_of(|| V::Int(next_random() as i64))
+}
+
+pub fn gen_double(_a: &[V]) -> V {
+    pred_gen("double?")
+}
+
+pub fn gen_string(_a: &[V]) -> V {
+    pred_gen("string?")
+}
+
+pub fn gen_string_alphanumeric(_a: &[V]) -> V {
+    pred_gen("string?")
+}
+
+pub fn gen_keyword(_a: &[V]) -> V {
+    pred_gen("keyword?")
+}
+
+pub fn gen_boolean(_a: &[V]) -> V {
+    pred_gen("boolean?")
+}
+
+// ---- clojure.spec.test.alpha
+
+// (stest/check 'f) or (stest/check ['f 'g] {:clojure.spec.test.check/opts {:num-tests n}}):
+// calls each fdef'd function with generated :args, checking :ret and :fn.
+pub fn stest_check(a: &[V]) -> V {
+    let names: Vec<V> = match a.first() {
+        None => SPECS.with(|r| {
+            r.borrow().iter().filter(|(_, v)| spec_tag(v).as_deref() == Some("fspec")).map(|(k, _)| k.clone()).collect()
+        }),
+        Some(v @ (V::Vector(_) | V::List(_) | V::Set(_))) => items(v),
+        Some(v) => vec![v.clone()],
+    };
+    let opts = c_get(&[a.get(1).cloned().unwrap_or(V::Nil), kw("clojure.spec.test.check/opts")]);
+    let n = match c_get(&[opts, kw("num-tests")]) {
+        V::Nil => 100,
+        v => to_i64(&v),
+    };
+    let check_one = |name: &V| -> V {
+        let short = |v: &V| disp(v).rsplit('/').next().unwrap_or("").to_string();
+        let found = SPECS.with(|r| {
+            r.borrow().iter().find(|(k, _)| matches!(k, V::Sym(_)) && short(k) == short(name)).map(|(_, v)| v.clone())
+        });
+        let Some(fspec) = found else {
+            return mapv(vec![kw("sym"), name.clone(), kw("failure"), s("no fdef")]);
+        };
+        let f = sf(&fspec, "var");
+        let (args_spec, ret_spec, fn_spec) = (sf(&fspec, "args"), sf(&fspec, "ret"), sf(&fspec, "fn"));
+        let mut result = V::Bool(true);
+        let mut fail_args = V::Nil;
+        for _ in 0..n {
+            let args = gen_value(&args_spec, 0);
+            let outcome = catch_clj(|| call(&f, &items(&args)));
+            let ok = match outcome {
+                Err(e) => {
+                    result = e;
+                    false
+                }
+                Ok(ret) => {
+                    let ret_ok = matches!(ret_spec, V::Nil) || !is_invalid(&spec_conform_value(&ret_spec, &ret));
+                    let fn_ok = matches!(fn_spec, V::Nil) || {
+                        let m = mapv(vec![kw("args"), spec_conform_value(&args_spec, &args), kw("ret"), ret.clone()]);
+                        !is_invalid(&spec_conform_value(&fn_spec, &m))
+                    };
+                    if !ret_ok || !fn_ok {
+                        result = V::Bool(false);
+                    }
+                    ret_ok && fn_ok
+                }
+            };
+            if !ok {
+                fail_args = args;
+                break;
+            }
+        }
+        let mut ret = vec![kw("result"), result, kw("num-tests"), V::Int(n)];
+        if !matches!(fail_args, V::Nil) {
+            ret.push(kw("fail"));
+            ret.push(fail_args);
+        }
+        mapv(vec![kw("sym"), name.clone(), kw("clojure.spec.test.check/ret"), mapv(ret)])
+    };
+    listv(names.iter().map(check_one).collect())
+}
+
+pub fn stest_summarize_results(a: &[V]) -> V {
+    let results = items(&a[0]);
+    let passed = results
+        .iter()
+        .filter(|r| matches!(c_get(&[c_get(&[(*r).clone(), kw("clojure.spec.test.check/ret")]), kw("result")]), V::Bool(true)))
+        .count();
+    mapv(vec![kw("total"), V::Int(results.len() as i64), kw("check-passed"), V::Int(passed as i64)])
 }

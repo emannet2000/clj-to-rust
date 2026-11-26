@@ -1,0 +1,12 @@
+[0 1 4 9 16 25 36 49] true
+[0 1 4 9 16 25] true
+8000
+:done true
+:timeout
+boom
+bound
+root
+[0 1 2 3 4]
+0 100
+(3 6) (2 "ab")
+[:forced :forced :forced :forced] 1

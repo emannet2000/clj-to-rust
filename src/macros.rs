@@ -788,6 +788,7 @@ fn expand_all(xs: &[Form]) -> R<Vec<Form>> {
 /// program. `defmacro` forms are removed from the result. Required
 /// namespaces with a source file are linked in first (see link.rs).
 pub fn expand_program(forms: Vec<Form>, base_dir: &Path) -> R<Vec<Form>> {
+    let forms = link::resolve_keywords(&forms)?;
     GLOBALS.with(|g| g.borrow_mut().clear());
     MACROS.with(|m| m.borrow_mut().clear());
     GENSYM_N.with(|n| n.set(0));
@@ -841,6 +842,7 @@ impl Linker {
     fn require_all(&mut self, reqs: &[link::Require]) -> R<()> {
         for r in reqs {
             let Some((path, forms)) = link::find_namespace(&r.lib, &self.roots)? else { continue };
+            let forms = link::resolve_keywords(&forms).map_err(|e| format!("{}: {}", path.display(), e))?;
             if !link::is_macro_only(&path) {
                 self.link(&r.lib, &path, &forms)?;
             }

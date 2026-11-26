@@ -1,0 +1,26 @@
+true false
+{:quantity 2, :unit :cups}
+{:flag true, :names ["a" "b"], :count [1 2]} {:count [3]}
+[:circle {:r 2}] [:square {:side 3}]
+false
+-1 - failed: (fn [%] (>= % 0)) spec: :spec2/age
+{:name "Ada"} - failed: (clojure.core/fn [%] (clojure.core/contains? % :age)) spec: :spec2/person
+1 - failed: string? in: [:name] at: [:name] spec: :spec2/name
+"cups" - failed: keyword? in: [1] at: [:unit] spec: :spec2/ingredient
+:extra - failed: Extra input in: [2] spec: :spec2/ingredient
+"x" - failed: int? in: [1] at: [1] spec: :spec2/point
+200 - failed: (clojure.spec.alpha/int-in 0 101) in: [:a 1] spec: :spec2/scores
+Success!
+
+((fn [%] (>= % 0))) -1
+(clojure.spec.alpha/keys :req-un [:spec2/name :spec2/age] :opt-un [:spec2/tags])
+(clojure.spec.alpha/cat :flag (clojure.spec.alpha/? boolean?) :names (clojure.spec.alpha/* string?) :count (clojure.spec.alpha/+ int?))
+(and int? (fn [%] (>= % 0)))
+true
+true
+true
+true
+5 true
+true true true
+add true 50
+Spec assertion failed

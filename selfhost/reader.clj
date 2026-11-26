@@ -121,7 +121,7 @@
     (= tok "false") (rd-form :bool false line)
     (str/starts-with? tok ":")
     (let [rest (subs tok 1)]
-      (if (or (= rest "") (str/starts-with? rest ":"))
+      (if (or (= rest "") (= rest ":") (str/starts-with? rest "::"))
         (throw (str "line " line ": unsupported keyword " tok))
         (rd-form :kw rest line)))
     (rd-numeric-start? tok)

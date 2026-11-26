@@ -17,6 +17,8 @@ thread_local! {
     static NS: RefCell<String> = RefCell::new("user".to_string());
     static TYPES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static COUNTER: RefCell<usize> = RefCell::new(0);
+    /// Names that refer to clojure.spec.alpha: its aliases and full names.
+    static SPEC_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 /// Resets per-program state: the namespace name and the record and type
@@ -42,6 +44,15 @@ pub fn start_program(forms: &[Form]) {
     }
     NS.with(|n| *n.borrow_mut() = ns);
     TYPES.with(|t| *t.borrow_mut() = types);
+    let mut spec_names: HashSet<String> = SPEC_LIBS.iter().map(|s| s.to_string()).collect();
+    for r in crate::link::requires(forms) {
+        if SPEC_LIBS.contains(&r.lib.as_str()) {
+            if let Some(a) = r.alias {
+                spec_names.insert(a);
+            }
+        }
+    }
+    SPEC_NAMES.with(|n| *n.borrow_mut() = spec_names);
     COUNTER.with(|c| *c.borrow_mut() = 0);
 }
 
@@ -97,10 +108,100 @@ fn ns() -> String {
     NS.with(|n| n.borrow().clone())
 }
 
+const SPEC_LIBS: &[&str] = &["clojure.spec.alpha", "cljs.spec.alpha", "cljd.spec.alpha"];
+
+/// The operation of a clojure.spec.alpha call (`s/and` -> "and").
+fn spec_op_name(name: &str) -> Option<&str> {
+    let (ns, op) = name.split_once('/')?;
+    SPEC_NAMES.with(|n| n.borrow().contains(ns)).then_some(op)
+}
+
+/// Which arguments of a spec operation are specs, so predicates there are
+/// wrapped with their source form.
+fn spec_pred_args(op: &str, n: usize) -> Vec<usize> {
+    match op {
+        "and" | "merge" | "tuple" => (0..n).collect(),
+        "or" | "alt" | "cat" => (1..n).step_by(2).collect(),
+        "nilable" | "*" | "+" | "?" | "spec" | "coll-of" | "every" | "valid?" | "conform" | "unform" | "explain"
+        | "explain-str" | "explain-data" | "assert" | "gen" | "exercise" | "form" | "describe" | "with-gen" => vec![0],
+        "map-of" => vec![0, 1],
+        "def" => vec![1],
+        _ => Vec::new(),
+    }
+}
+
+/// `p` as `(rt-spec-pred 'p p)`, unless it is a keyword, a literal, a spec
+/// operation or already wrapped.
+fn spec_pred(b: &B, p: &Form) -> Option<Form> {
+    match &p.k {
+        K::Kw(_) | K::Str(_) | K::Int(_) | K::Float(_) | K::Nil | K::Bool(_) => None,
+        K::List(xs) => match xs.first().and_then(sym_name) {
+            Some("rt-spec-pred") => None,
+            Some(h) if spec_op_name(h).is_some() => None,
+            _ => Some(b.call("rt-spec-pred", vec![b.list(vec![b.sym("quote"), p.clone()]), p.clone()])),
+        },
+        K::FnLit(body) => {
+            let mut shown = crate::syntax::fn_literal_form(p, body);
+            // #(f % x) is shown as (fn [%] (f % x)).
+            if let K::List(parts) = &shown.k {
+                if matches!(&parts[1].k, K::Vector(ps) if ps.len() == 1) {
+                    shown = rename_sym(&shown, "%1", "%");
+                }
+            }
+            Some(b.call("rt-spec-pred", vec![b.list(vec![b.sym("quote"), shown]), p.clone()]))
+        }
+        _ => Some(b.call("rt-spec-pred", vec![b.list(vec![b.sym("quote"), p.clone()]), p.clone()])),
+    }
+}
+
+fn rename_sym(f: &Form, from: &str, to: &str) -> Form {
+    let k = match &f.k {
+        K::Sym(s) if s == from => K::Sym(to.to_string()),
+        K::List(xs) => K::List(xs.iter().map(|x| rename_sym(x, from, to)).collect()),
+        K::Vector(xs) => K::Vector(xs.iter().map(|x| rename_sym(x, from, to)).collect()),
+        K::Map(xs) => K::Map(xs.iter().map(|x| rename_sym(x, from, to)).collect()),
+        K::Set(xs) => K::Set(xs.iter().map(|x| rename_sym(x, from, to)).collect()),
+        other => other.clone(),
+    };
+    Form { k, line: f.line, column: f.column }
+}
+
+/// Spec calls with their predicates' source forms; (s/fdef f ...) passes the
+/// function itself.
+fn spec_call(b: &B, f: &Form, name: &str, op: &str, args: &[Form]) -> R<Option<Form>> {
+    if op == "fdef" {
+        let Some(fname) = args.first() else { return err(f, "fdef needs a function name") };
+        let mut call = vec![b.list(vec![b.sym("quote"), fname.clone()]), fname.clone()];
+        for pair in args[1..].chunks(2) {
+            call.push(pair[0].clone());
+            if let Some(v) = pair.get(1) {
+                call.push(spec_pred(b, v).unwrap_or_else(|| v.clone()));
+            }
+        }
+        return Ok(Some(b.call("rt-spec-fdef", call)));
+    }
+    let wrap = spec_pred_args(op, args.len());
+    let mut changed = false;
+    let mut out = vec![b.sym(name)];
+    for (i, a) in args.iter().enumerate() {
+        match wrap.contains(&i).then(|| spec_pred(b, a)).flatten() {
+            Some(w) => {
+                changed = true;
+                out.push(w);
+            }
+            None => out.push(a.clone()),
+        }
+    }
+    Ok(changed.then(|| b.list(out)))
+}
+
 /// Rewrites a built-in macro call; None when `name` is not one.
 pub fn builtin(f: &Form, name: &str, xs: &[Form]) -> R<Option<Form>> {
     let b = B { at: f };
     let args = &xs[1..];
+    if let Some(op) = spec_op_name(name) {
+        return spec_call(&b, f, name, op, args);
+    }
     let out = match name {
         "letfn" => letfn(&b, f, args)?,
         "for" => for_form(&b, f, args)?,
@@ -124,7 +225,9 @@ pub fn builtin(f: &Form, name: &str, xs: &[Form]) -> R<Option<Form>> {
         "lazy-seq" => b.call("rt-lazy-seq", vec![thunk(&b, args)]),
         "delay" => b.call("rt-delay", vec![thunk(&b, args)]),
         "future" => b.call("rt-future", vec![thunk(&b, args)]),
-        "dosync" | "time" => b.call("do", args.to_vec()),
+        "dosync" => b.call("rt-dosync", vec![thunk(&b, args)]),
+        "time" => b.call("do", args.to_vec()),
+        "pvalues" => b.call("pcalls", args.iter().map(|x| thunk(&b, std::slice::from_ref(x))).collect()),
         "with-open" => {
             let Some(K::Vector(bs)) = args.first().map(|x| &x.k) else {
                 return err(f, "with-open needs a binding vector");
@@ -143,7 +246,10 @@ pub fn builtin(f: &Form, name: &str, xs: &[Form]) -> R<Option<Form>> {
             }
             body
         }
-        "locking" => b.call("do", args.get(1..).unwrap_or(&[]).to_vec()),
+        "locking" => {
+            let Some(x) = args.first() else { return err(f, "locking needs a value") };
+            b.call("rt-locking", vec![x.clone(), thunk(&b, &args[1..])])
+        }
         "assert" => {
             let Some(test) = args.first() else { return err(f, "assert needs a test") };
             let msg = match args.get(1) {

@@ -74,6 +74,8 @@
     "dart:math" "math_"
     ("clojure.string" "cljd.string") "str_"
     ("clojure.spec.alpha" "cljs.spec.alpha" "cljd.spec.alpha") "spec_"
+    ("clojure.spec.gen.alpha" "cljs.spec.gen.alpha") "gen_"
+    ("clojure.spec.test.alpha" "cljs.spec.test.alpha") "stest_"
     nil))
 
 ;; ---------------------------------------------------------------------------
@@ -165,7 +167,7 @@
           code (if (:repl @st)
                  (str "cljd_repl_global(" (rust-str name) ", || " code ")")
                  code)]
-      (str "thread_local! {\n    static d_" (cf-munge name) ": RefCell<V> = RefCell::new(" code ");\n}\n"))))
+      (str "static d_" (cf-munge name) ": Var = Var::new(|| RefCell::new(" code "));\n"))))
 
 (defn cf-defn-item [st f xs]
   (let [name (cf-sym-name (get xs 1))]
@@ -354,7 +356,7 @@
       nil
       (let [ns (first parts)
             n (str/join "/" (rest parts))]
-        (when-let [prefix (get (:aliases @st) ns)]
+        (when-let [prefix (or (get (:aliases @st) ns) (cf-lib-prefix ns))]
           (let [r (str prefix (cf-munge n))]
             (if (cf-has-rt? r) r nil)))))))
 
@@ -869,15 +871,15 @@
                    (str code "let " t " = " v "; ")
                    (conj vars [(cf-munge name) t]))))
         (let [code2 (reduce (fn [c [var t]]
-                              (str c "let " t " = d_" var ".with(|v| v.replace(" t ")); "))
+                              (str c "d_" var ".push_binding(" t "); "))
                             code vars)
               recurs-before (:try-recurs @st)
               body (cf-do-block st (vec (rest args)) (cf-in-try env))
               r (cf-fresh st "res")
-              code3 (reduce (fn [c [var t]]
-                              (str c "d_" var ".with(|v| *v.borrow_mut() = " t "); "))
+              code3 (reduce (fn [c [var _]]
+                              (str c "d_" var ".pop_binding(); "))
                             (str code2 "let " r " = catch_clj(|| " body "); ")
-                            vars)]
+                            (reverse vars))]
           (cf-continue-parked-recur
            st (str code3 "match " r " { Ok(v) => v, Err(e) => throw_val(e) } }")
            r (:recur env) recurs-before))))))
