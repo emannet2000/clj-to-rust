@@ -29,6 +29,9 @@ enum DefKind {
 struct Recur {
     label: String,
     params: Vec<String>,
+    /// Inside a `try` body, which runs as a closure: `recur` parks its
+    /// arguments and the code after the `try` continues the loop.
+    in_try: bool,
 }
 
 #[derive(Clone, Default)]
@@ -55,6 +58,8 @@ pub struct Compiler {
     /// referred bare name -> Rust function name
     refers: HashMap<String, String>,
     counter: usize,
+    /// Number of `recur`s compiled inside `try` bodies.
+    try_recurs: usize,
     mapped: bool,
     repl: bool,
 }
@@ -91,6 +96,7 @@ impl Compiler {
             aliases: HashMap::new(),
             refers: HashMap::new(),
             counter: 0,
+            try_recurs: 0,
             mapped: false,
             repl: false,
         }
@@ -342,6 +348,7 @@ impl Compiler {
                 recur: Some(Recur {
                     label: label.clone(),
                     params: pnames.clone(),
+                    in_try: false,
                 }),
             };
             let mut binds = Vec::new();
@@ -778,6 +785,7 @@ impl Compiler {
         inner_env.recur = Some(Recur {
             label: label.clone(),
             params: pnames.clone(),
+            in_try: false,
         });
         let mut inner = Vec::new();
         for (p, pat) in pnames.iter().zip(pats.iter()) {
@@ -813,6 +821,11 @@ impl Compiler {
             let t = self.fresh("r");
             code.push_str(&format!("let {} = {}; ", t, self.expr(a, env)?));
             temps.push(t);
+        }
+        if target.in_try {
+            self.try_recurs += 1;
+            code.push_str(&format!("set_try_recur(vec![{}]); V::Nil }}", temps.join(", ")));
+            return Ok(code);
         }
         for (p, t) in target.params.iter().zip(temps.iter()) {
             code.push_str(&format!("{} = {}; ", p, t));
@@ -1161,17 +1174,45 @@ impl Compiler {
         for (var, t) in &vars {
             code.push_str(&format!("let {t} = d_{var}.with(|v| v.replace({t})); "));
         }
-        let body = self.do_block(&args[1..], env)?;
+        let recurs_before = self.try_recurs;
+        let mut body_env = env.clone();
+        if let Some(target) = &mut body_env.recur {
+            target.in_try = true;
+        }
+        let body = self.do_block(&args[1..], &body_env)?;
         let r = self.fresh("res");
         code.push_str(&format!("let {r} = catch_clj(|| {body}); "));
         for (var, t) in &vars {
             code.push_str(&format!("d_{var}.with(|v| *v.borrow_mut() = {t}); "));
         }
         code.push_str(&format!("match {r} {{ Ok(v) => v, Err(e) => throw_val(e) }} }}"));
-        Ok(code)
+        Ok(self.continue_parked_recur(code, &r, &env.recur, recurs_before))
+    }
+
+    /// After a closure-wrapped body (`try`, `binding`): a recur parked inside
+    /// it continues the enclosing loop here, unless this form is itself
+    /// inside another closure-wrapped body.
+    fn continue_parked_recur(&mut self, code: String, r: &str, outer: &Option<Recur>, before: usize) -> String {
+        if self.try_recurs == before {
+            return code;
+        }
+        let Some(target) = outer else { return code };
+        if target.in_try {
+            return code;
+        }
+        let ra = self.fresh("ra");
+        let mut assign = String::new();
+        for (i, p) in target.params.iter().enumerate() {
+            assign.push_str(&format!("{p} = {ra}[{i}].clone(); "));
+        }
+        format!(
+            "{{ let {r} = {code}; if let Some({ra}) = take_try_recur() {{ {assign}continue {}; }} {r} }}",
+            target.label
+        )
     }
 
     fn try_form(&mut self, f: &Form, args: &[Form], env: &Env) -> R<String> {
+        let outer_recur = env.recur.clone();
         let mut body = Vec::new();
         let mut catch: Option<(&Form, &[Form])> = None;
         let mut finally: Option<&[Form]> = None;
@@ -1197,6 +1238,12 @@ impl Compiler {
                 }
             }
         }
+        let recurs_before = self.try_recurs;
+        let mut body_env = env.clone();
+        if let Some(target) = &mut body_env.recur {
+            target.in_try = true;
+        }
+        let env = &body_env;
         let body_code = self.do_block(&body, env)?;
         let r = self.fresh("res");
         let mut code = format!("{{ let mut {r} = catch_clj(|| {body_code}); ");
@@ -1220,7 +1267,7 @@ impl Compiler {
             "match {r} {{ Ok(v) => v, Err(e) => throw_val(e) }} }}"
         ));
         let _ = f;
-        Ok(code)
+        Ok(self.continue_parked_recur(code, &r, &outer_recur, recurs_before))
     }
 
     // -----------------------------------------------------------------------

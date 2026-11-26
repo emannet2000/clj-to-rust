@@ -88,6 +88,20 @@ fn fail(msg: &str) -> ! {
     throw_val(V::Str(Rc::from(msg)))
 }
 
+thread_local! {
+    static TRY_RECUR: RefCell<Option<Vec<V>>> = RefCell::new(None);
+}
+
+// `recur` inside a `try` body parks its arguments here; the code after the
+// `try` takes them and continues the loop.
+pub fn set_try_recur(args: Vec<V>) {
+    TRY_RECUR.with(|r| *r.borrow_mut() = Some(args));
+}
+
+pub fn take_try_recur() -> Option<Vec<V>> {
+    TRY_RECUR.with(|r| r.borrow_mut().take())
+}
+
 pub fn catch_clj<F: FnOnce() -> V>(f: F) -> Result<V, V> {
     match panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(v) => Ok(v),
@@ -2038,7 +2052,14 @@ pub fn cljd_repl(
             }
             let mut next = definitions.clone();
             if !kind.is_empty() {
-                let key = if kind == "ns" { ":ns".to_string() } else { name.clone() };
+                // Unnamed definitions (methods, extensions) are keyed by their text.
+                let key = match kind.as_str() {
+                    "ns" => ":ns".to_string(),
+                    "defmethod" | "extend-type" | "extend-protocol" | "derive" => {
+                        format!("{kind} {}", form.text.trim())
+                    }
+                    _ => name.clone(),
+                };
                 if let Some((_, previous)) = next.iter_mut().find(|(k, _)| *k == key) {
                     if kind == "defonce" {
                         println!("{name}");

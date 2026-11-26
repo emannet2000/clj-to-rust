@@ -21,3 +21,15 @@ A,B
 9.0
 caught boom
 finally
+2
+f 0  f 1  f 2  [0 1 2]
+6 2
+13
+9 3 true 4
+round unknown
+(10 11 12 13 14) (0 2 4)
+([1 :a] [1 :b] [3 :a] [3 :b])
+true true
+6
+ex-info 7
+ABC X 3

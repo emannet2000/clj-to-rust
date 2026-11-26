@@ -10,6 +10,24 @@
 (defn destr [{:keys [a b] :or {b 9} :as m} [x y & r]]
   (str a "/" b "/" (count m) "/" x "/" y "/" (count r)))
 
+(def ^:dynamic *depth* 1)
+(defn depth-plus [n] (+ *depth* n))
+
+(defn attempt [n]
+  (if (< n 2) (throw (ex-info "fail" {:n n})) n))
+
+(defn retry [n]
+  (try (attempt n)
+       (catch Exception e (recur (inc n)))))
+
+(defprotocol Area (area [this]))
+(defrecord Sq [side] Area (area [_] (* side side)))
+(extend-type String Area (area [s] (count s)))
+
+(defmulti describe :kind)
+(defmethod describe :circle [_] "round")
+(defmethod describe :default [_] "unknown")
+
 (defn main []
   (println (arities))
   (println (arities 1))
@@ -38,4 +56,26 @@
   (try
     (throw "boom")
     (catch Exception e (println "caught" e))
-    (finally (println "finally"))))
+    (finally (println "finally")))
+  (println (retry 0))
+  (println (loop [i 0 acc []]
+             (if (< i 3)
+               (try (try (recur (inc i) (conj acc i))
+                         (finally (print "f" i " ")))
+                    (catch Exception e :never))
+               acc)))
+  (println (binding [*depth* 5] (depth-plus 1)) (depth-plus 1))
+  (println (loop [i 0] (binding [*depth* i] (if (< i 3) (recur (inc i)) (depth-plus 10)))))
+  (println (area (->Sq 3)) (area "abc") (satisfies? Area (->Sq 1)) (:side (->Sq 4)))
+  (println (describe {:kind :circle}) (describe {:kind :other}))
+  (println (take 5 (iterate inc 10)) (take 3 (map * (range) (repeat 2))))
+  (println (for [x [1 2 3] y [:a :b] :when (odd? x)] [x y]))
+  (letfn [(ev? [n] (if (zero? n) true (od? (dec n))))
+          (od? [n] (if (zero? n) false (ev? (dec n))))]
+    (println (ev? 10) (od? 7)))
+  (println (reduce (fn [acc x] (if (> x 3) (reduced acc) (+ acc x))) 0 (range)))
+  (try
+    (throw (ex-info "typed" {:code 7}))
+    (catch IllegalStateException e (println "wrong handler"))
+    (catch ExceptionInfo e (println "ex-info" (:code (ex-data e)))))
+  (println (.toUpperCase "abc") (.. " x " (trim) (toUpperCase)) @(delay (+ 1 2))))

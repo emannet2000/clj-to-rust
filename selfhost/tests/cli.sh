@@ -5,17 +5,34 @@ compiler=$1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-cat > "$tmp/error.clj" <<'CLJ'
-(loop [i 0]
-  (try
-    (recur (inc i))
-    (catch Exception e 0)))
-CLJ
-if "$compiler" "$tmp/error.clj" --build > "$tmp/build.out" 2> "$tmp/build.err"; then
-  echo "Expected rustc to reject recur inside try" >&2
+# A rustc stand-in that rejects programs containing the string
+# "force-rustc-error", reporting the error at that literal's position in the
+# generated Rust, and runs the real rustc otherwise.
+cat > "$tmp/rustc-stub" <<'SH'
+#!/usr/bin/env bash
+src=
+for a in "$@"; do case "$a" in *.rs) src=$a ;; esac; done
+needle='s("force-rustc-error")'
+if [ -n "$src" ] && grep -qF "$needle" "$src"; then
+  awk -v f="$src" -v n="$needle" \
+    'index($0, n) { printf "error: forced failure\n --> %s:%d:%d\n", f, NR, index($0, n); exit }' \
+    "$src" >&2
   exit 1
 fi
-grep -F "Clojure source: $tmp/error.clj:3:5" "$tmp/build.err" > /dev/null
+exec "${REAL_RUSTC:-rustc}" "$@"
+SH
+chmod +x "$tmp/rustc-stub"
+
+cat > "$tmp/error.clj" <<'CLJ'
+(defn main []
+  (println
+    (str "force-rustc-error")))
+CLJ
+if RUSTC="$tmp/rustc-stub" "$compiler" "$tmp/error.clj" --build > "$tmp/build.out" 2> "$tmp/build.err"; then
+  echo "Expected the rustc stub to reject the program" >&2
+  exit 1
+fi
+grep -F "Clojure source: $tmp/error.clj:3:10" "$tmp/build.err" > /dev/null
 python3 - "$tmp/error.rs.map" "$tmp/error.clj" <<'PY'
 import json
 import sys
@@ -33,10 +50,9 @@ cat > "$tmp/repl.clj" <<'CLJ'
 @alias
 (defmacro twice [x] `(+ ~x ~x))
 (twice 21)
-(loop [i 0]
-  (try
-    (recur (inc i))
-    (catch Exception e 0)))
+(do
+  (+ 1 2)
+  (str "force-rustc-error"))
 @counter
 :reset
 counter
@@ -51,7 +67,7 @@ twice
 42
 {:value 1}
 OUT
-"$compiler" --repl < "$tmp/repl.clj" > "$tmp/repl.out" 2> "$tmp/repl.err"
+RUSTC="$tmp/rustc-stub" "$compiler" --repl < "$tmp/repl.clj" > "$tmp/repl.out" 2> "$tmp/repl.err"
 diff -u "$tmp/repl.expected" "$tmp/repl.out"
-grep -F 'Clojure source: <repl>:9:5' "$tmp/repl.err" > /dev/null
+grep -F 'Clojure source: <repl>:9:8' "$tmp/repl.err" > /dev/null
 grep -F "unable to resolve symbol 'counter'" "$tmp/repl.err" > /dev/null

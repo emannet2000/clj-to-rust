@@ -31,7 +31,7 @@
   (update env :locals conj [name r]))
 
 (defn cf-new []
-  (atom {:defs {} :aliases {} :refers {} :counter 0}))
+  (atom {:defs {} :aliases {} :refers {} :counter 0 :try-recurs 0}))
 
 (defn cf-fresh [st base]
   (let [s (swap! st update :counter inc)]
@@ -590,11 +590,15 @@
                   (recur (rest as)
                          (str code "let " t " = " (cf-expr st a env) "; ")
                          (conj temps t)))))]
-      (loop [ps (:params target) ts (second r) code (first r)]
-        (if (empty? ps)
-          (str code "continue " (:label target) "; }")
-          (recur (rest ps) (rest ts)
-                 (str code (first ps) " = " (first ts) "; ")))))))
+      (if (:in-try target)
+        (do
+          (swap! st update :try-recurs inc)
+          (str (first r) "set_try_recur(vec![" (str/join ", " (second r)) "]); V::Nil }"))
+        (loop [ps (:params target) ts (second r) code (first r)]
+          (if (empty? ps)
+            (str code "continue " (:label target) "; }")
+            (recur (rest ps) (rest ts)
+                   (str code (first ps) " = " (first ts) "; "))))))))
 
 (defn cf-and-chain [st args env]
   (cond
@@ -867,15 +871,43 @@
         (let [code2 (reduce (fn [c [var t]]
                               (str c "let " t " = d_" var ".with(|v| v.replace(" t ")); "))
                             code vars)
-              body (cf-do-block st (vec (rest args)) env)
+              recurs-before (:try-recurs @st)
+              body (cf-do-block st (vec (rest args)) (cf-in-try env))
               r (cf-fresh st "res")
               code3 (reduce (fn [c [var t]]
                               (str c "d_" var ".with(|v| *v.borrow_mut() = " t "); "))
                             (str code2 "let " r " = catch_clj(|| " body "); ")
                             vars)]
-          (str code3 "match " r " { Ok(v) => v, Err(e) => throw_val(e) } }"))))))
+          (cf-continue-parked-recur
+           st (str code3 "match " r " { Ok(v) => v, Err(e) => throw_val(e) } }")
+           r (:recur env) recurs-before))))))
 
-(defn cf-try-form [st f args env]
+(defn cf-in-try [env]
+  (if (some? (:recur env)) (assoc-in env [:recur :in-try] true) env))
+
+;; After a closure-wrapped body (try, binding): a recur parked inside it
+;; continues the enclosing loop here, unless this form is itself inside
+;; another closure-wrapped body.
+(defn cf-continue-parked-recur [st code r outer-recur recurs-before]
+  (if (and (> (:try-recurs @st) recurs-before)
+           (some? outer-recur)
+           (not (:in-try outer-recur)))
+    (let [ra (cf-fresh st "ra")
+          assign (loop [ps (:params outer-recur) i 0 out ""]
+                   (if (empty? ps)
+                     out
+                     (recur (rest ps) (inc i)
+                            (str out (first ps) " = " ra "[" i "].clone(); "))))]
+      (str "{ let " r " = " code "; if let Some(" ra ") = take_try_recur() { "
+           assign "continue " (:label outer-recur) "; } " r " }"))
+    code))
+
+(defn cf-try-form [st f args env0]
+  (let [recurs-before (:try-recurs @st)
+        [code r] (cf-try-code st f args (cf-in-try env0))]
+    (cf-continue-parked-recur st code r (:recur env0) recurs-before)))
+
+(defn cf-try-code [st f args env]
   (let [body (atom [])
         catch (atom nil)
         finally (atom nil)]
@@ -915,7 +947,7 @@
               (str "let _ = " (cf-do-block st @finally env) "; ")
               "")
             code3 (str "match " r " { Ok(v) => v, Err(e) => throw_val(e) } }")]
-        (str code0 code1 code2 code3)))))
+        [(str code0 code1 code2 code3) r]))))
 
 ;; ---------------------------------------------------------------------------
 ;; #() literals
