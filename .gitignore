@@ -1,0 +1,13 @@
+/target/
+*.swp
+*.rs.map
+*.rs.bin
+# self-hosted bootstrap outputs (rebuilt by selfhost/build.sh)
+/selfhost/stage1
+/selfhost/stage2
+/selfhost/stage3
+/selfhost/stage*.rs
+# stray local artifacts
+/clj-rust
+/hello.rs
+/hello.clj

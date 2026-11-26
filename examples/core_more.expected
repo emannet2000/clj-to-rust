@@ -1,0 +1,34 @@
+((1 3) (2 4) (5))
+(:a :c)
+(1 2 4 8 16)
+(:x :x :x)
+(1 3 6 10)
+(10 11 13)
+(1 2 1 nil)
+(2 3) (1 2) (1 2)
+(3 2 1)
+2 22
+[2 3]
+:p
+:q
+[:a :b]
+#{1 2 3}
+false true
+true false
+5 11
+:done
+ccc b
+bb
+true false true false
+true false true false
+true false
+8 14 6
+3 -3
+42 true 2.5 true
+true
+(1 2 3)
+36
+9 3
+7
+inner
+my_app.core_ns

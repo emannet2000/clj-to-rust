@@ -1,0 +1,24 @@
+negative zero positive
+yes 
+3 42
+10
+30
+HELLO a-b
+2
+{:n 2}
+[0 1 2]
+(1 2 3)
+two
+atom 11
+(a b :c)
+true true
+4.0
+(1 4 9)
+9
+(0 1 2)
+(1 2 3 4)
+true true
+1 :a
+1 :b
+2 :a
+2 :b

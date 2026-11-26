@@ -1,0 +1,12 @@
+6 20 42 2
+4 9 -1
+2 3 true 2
+#protocols.core.Rect{:w 10, :h 3} {:w 2} #protocols.core.Rect{:w 2, :h 3}
+#protocols.core.Rect{:w 1, :h 2, :extra 3}
+#protocols.core.Rect{:w 4, :h 6} #protocols.core.Rect{:w 5, :h 6}
+true true
+100
+true false false
+true
+#protocols.core.Rect{:w 1, :h 2}
+#object[protocols.core.Pt]

@@ -1,0 +1,17 @@
+delay [false 42 true]
+volatile 10
+transient [1 2]
+transient-map {:a 1, :b 2}
+doto 11
+letfn 120 true
+while 3
+binding :normal :scoped :normal
+describe 12 9 :unknown
+sound meow generic noise
+iface hi ada
+ref 10
+agent 6 6
+promise 42
+future 3
+with-open 2
+locked

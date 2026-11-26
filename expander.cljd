@@ -1,0 +1,1018 @@
+(ns cljd2dart.expander
+  "Macro expansion and namespace loading, without a JVM.
+
+  Macro bodies (and the helper functions they call) run in a small
+  interpreter for the Clojure subset below, inside the transpiler process:
+
+    special forms  quote if do let let* loop loop* recur fn fn* def throw try
+                   letfn var
+    core macros    when when-not if-not cond condp case and or -> ->> as->
+                   cond-> cond->> some-> some->> when-let if-let when-some
+                   if-some when-first doseq dotimes for comment declare
+                   defn defn- defmacro
+    destructuring  vectors (& :as), maps (:keys :strs :syms :or :as)
+    functions      the core functions in `core-fns`
+
+  Dart interop inside macro bodies is limited to the curated functions in
+  `dart-static-fns` and the methods in `dart-methods`, so compilation stays
+  reflective-free and portable.
+
+  The loader reads a program's entry namespace and every ClojureDart
+  namespace it requires, expands user macros, and returns all forms in
+  dependency order with :cljd/ns, :file, :line and :column metadata. .clj
+  files are loaded for their macros only."
+  (:require [cljd.string :as str]
+            [cljd2dart.reader :as r]))
+
+;; ---------------------------------------------------------------------------
+;; Errors
+;; ---------------------------------------------------------------------------
+
+(defn- located? [e] (:cljd2dart/located (ex-data e)))
+
+(defn- error-message [e]
+  (let [msg (or (ex-message e) (str e))]
+    (if (str/starts-with? msg "Exception: ") (subs msg 11) msg)))
+
+(defn- fail [msg form]
+  (throw (ex-info msg (merge (select-keys (meta form) [:line :column :file]) {}))))
+
+;; ---------------------------------------------------------------------------
+;; Interpreter state
+;; ---------------------------------------------------------------------------
+;;
+;; state: atom {ns-name {:aliases {alias ns} :refers {name ns}
+;;                       :macros {name f} :vals {name value}}}
+;; ctx:   {:state state :ns ns-name}
+
+(defn new-state [] (atom {}))
+
+(defn- ns-record [ctx ns] (get @(:state ctx) ns))
+
+(defn- update-ns! [ctx ns f & args]
+  (swap! (:state ctx) (fn [st] (assoc st ns (apply f (get st ns {}) args)))))
+
+(def ^:private core-namespaces
+  #{"clojure.core" "cljd.core" "clojure.string" "cljd.string" "clojure.set" "cljd.set"})
+
+(def ^:private builtin-namespaces
+  (into core-namespaces
+        #{"clojure.spec.alpha" "cljs.spec.alpha" "cljd.spec" "cljd2dart.spec"
+          "clojure.spec.gen.alpha" "clojure.spec.test.alpha"
+          "cljd.flutter"}))
+
+(defn- string-fns []
+  {"join" str/join "split" str/split "replace" str/replace "lower-case" str/lower-case
+   "upper-case" str/upper-case "trim" str/trim "blank?" str/blank?
+   "starts-with?" str/starts-with? "ends-with?" str/ends-with? "includes?" str/includes?
+   "capitalize" str/capitalize "index-of" str/index-of "split-lines" str/split-lines})
+
+(def ^:private gensym-counter (atom 0))
+
+(defn- swap-args
+  "swap! for macro-time evaluation: extra arguments arrive as a list."
+  [a f & args]
+  (reset! a (apply f (cons @a args)))
+  @a)
+
+(defn- gensym*
+  ([] (gensym* "G__"))
+  ([prefix] (symbol (str prefix (swap! gensym-counter inc)))))
+
+(defn- core-fns []
+  {"list" list "list*" list* "cons" cons "concat" concat "seq" seq "first" first
+   "second" second "rest" rest "next" next "nth" nth "last" last "butlast" butlast
+   "ffirst" ffirst "nfirst" nfirst "nnext" nnext "fnext" fnext
+   "count" count "empty?" empty? "not-empty" not-empty "empty" empty
+   "map" map "mapv" mapv "mapcat" mapcat "filter" filter "filterv" filterv "remove" remove
+   "keep" keep "map-indexed" map-indexed "reduce" reduce "reduce-kv" reduce-kv
+   "apply" apply "vector" vector "vec" vec "hash-map" hash-map "array-map" hash-map
+   "hash-set" hash-set "set" set "assoc" assoc "dissoc" dissoc "get" get "get-in" get-in
+   "assoc-in" assoc-in "update" update "update-in" update-in "conj" conj "into" into
+   "keys" keys "vals" vals "merge" merge "select-keys" select-keys "zipmap" zipmap
+   "contains?" contains? "find" find "disj" disj
+   "partition" partition "partition-all" partition-all "interleave" interleave
+   "interpose" interpose "take" take "drop" drop "take-while" take-while
+   "drop-while" drop-while "split-at" split-at "split-with" split-with "reverse" reverse
+   "sort" sort "sort-by" sort-by "distinct" distinct "group-by" group-by
+   "frequencies" frequencies "flatten" flatten "range" range "repeat" repeat
+   "some" some "every?" every? "not-any?" not-any? "identity" identity
+   "constantly" constantly "comp" comp "partial" partial "juxt" juxt "complement" complement
+   "str" str "subs" subs "name" name "namespace" namespace "symbol" symbol "keyword" keyword
+   "gensym" gensym* "symbol?" symbol? "keyword?" keyword? "string?" string?
+   "number?" number? "integer?" integer? "int?" int? "seq?" seq? "vector?" vector?
+   "map?" map? "set?" set? "list?" list? "coll?" coll? "sequential?" sequential?
+   "nil?" nil? "some?" some? "true?" true? "false?" false? "fn?" fn? "boolean" boolean
+   "=" = "not=" not= "<" < ">" > "<=" <= ">=" >= "+" + "-" - "*" * "/" /
+   "inc" inc "dec" dec "mod" mod "rem" rem "quot" quot "max" max "min" min "abs" abs
+   "zero?" zero? "pos?" pos? "neg?" neg? "even?" even? "odd?" odd? "not" not
+   "atom" atom "deref" deref "reset!" reset! "swap!" swap-args
+   "meta" meta "with-meta" with-meta "vary-meta" vary-meta
+   "pr-str" pr-str "prn" prn "println" println "print" print
+   "ex-info" ex-info "ex-data" ex-data "ex-message" ex-message
+   "re-pattern" re-pattern "re-matches" re-matches "re-find" re-find
+   "hash" hash "compare" compare "doall" doall "dorun" dorun "vary" vary-meta})
+
+;; ---------------------------------------------------------------------------
+;; Macro-time Dart interop (curated, no reflection)
+;; ---------------------------------------------------------------------------
+
+(def ^:private dart-static-fns
+  "Dart API a macro body may call. Curated so the interpreter never needs
+  reflection and generated programs stay portable."
+  {"String/fromCharCode" (fn [code] (String/fromCharCode code))
+   "int/parse" (fn [s] (int/parse s))
+   "double/parse" (fn [s] (double/parse s))})
+
+(def ^:private dart-methods
+  "Instance methods a macro body may call; the receiver is the first argument."
+  {"toUpperCase" (fn [s] (.toUpperCase s))
+   "toLowerCase" (fn [s] (.toLowerCase s))
+   "trim" (fn [s] (.trim s))
+   "split" (fn [s p] (.split s p))
+   "replaceAll" (fn [s a b] (.replaceAll s a b))
+   "startsWith" (fn [s p] (.startsWith s p))
+   "endsWith" (fn [s p] (.endsWith s p))
+   "contains" (fn [s p] (.contains s p))
+   "indexOf" (fn [s p] (.indexOf s p))
+   "substring" (fn [s a] (.substring s a))
+   "toString" (fn [x] (.toString x))
+   "length" (fn [x] (.length x))
+   "codeUnitAt" (fn [s i] (.codeUnitAt s i))
+   "abs" (fn [x] (.abs x))
+   "round" (fn [x] (.round x))
+   "floor" (fn [x] (.floor x))
+   "ceil" (fn [x] (.ceil x))
+   "toInt" (fn [x] (.toInt x))
+   "toDouble" (fn [x] (.toDouble x))})
+
+(defn- dart-method-name [h]
+  (str/replace h #"^\.-?" ""))
+
+(defn- interop-error [form]
+  (fail (str "Dart interop is not available in macros (supported: "
+             (str/join ", " (sort (concat (keys dart-static-fns)
+                                          (map #(str "." %) (keys dart-methods))))))
+        form))
+
+(def ^:private core-table (atom nil))
+
+(defn- core-lookup [ns nm]
+  (let [table (or @core-table (reset! core-table {:core (core-fns) :string (string-fns)}))]
+    (cond
+      (contains? #{"clojure.string" "cljd.string"} ns) (get (:string table) nm)
+      :else (get (:core table) nm))))
+
+;; ---------------------------------------------------------------------------
+;; Symbol resolution
+;; ---------------------------------------------------------------------------
+
+(defn- full-ns
+  "The namespace an alias (or full name) designates from namespace ns."
+  [ctx ns alias]
+  (or (get (:aliases (ns-record ctx ns)) alias) alias))
+
+(defn- lookup
+  "[kind value] for a global symbol: kind is :macro, :value or nil."
+  [ctx sym]
+  (let [ns (namespace sym)
+        nm (name sym)
+        current (:ns ctx)]
+    (if ns
+      (let [target (full-ns ctx current ns)
+            record (ns-record ctx target)]
+        (cond
+          (contains? (:macros record) nm) [:macro (get (:macros record) nm)]
+          (contains? (:vals record) nm) [:value (get (:vals record) nm)]
+          (contains? core-namespaces target)
+          (let [f (core-lookup target nm)] (when (some? f) [:core f]))
+          :else nil))
+      (let [record (ns-record ctx current)
+            referred (get (:refers record) nm)
+            from (when referred (ns-record ctx referred))]
+        (cond
+          (contains? (:macros record) nm) [:macro (get (:macros record) nm)]
+          (contains? (:vals record) nm) [:value (get (:vals record) nm)]
+          (and from (contains? (:macros from) nm)) [:macro (get (:macros from) nm)]
+          (and from (contains? (:vals from) nm)) [:value (get (:vals from) nm)]
+          :else (let [f (core-lookup "clojure.core" nm)] (when (some? f) [:core f])))))))
+
+(defn- macro-fn
+  "The macro function sym names in ctx, unless a local shadows it."
+  [ctx locals sym]
+  (when (and (symbol? sym) (not (contains? locals sym)))
+    (let [[kind f] (lookup ctx sym)]
+      (when (= kind :macro) f))))
+
+;; ---------------------------------------------------------------------------
+;; Interpreter
+;; ---------------------------------------------------------------------------
+
+(declare ev ev-body make-fn bind-pattern)
+
+(defn- recur-value? [x] (and (map? x) (contains? x ::recur)))
+
+(defn- resolve-value [sym env ctx]
+  (cond
+    (contains? env sym) (get env sym)
+    :else (let [[kind v] (lookup ctx sym)]
+            (cond
+              (= kind :macro) (fail (str "Can't take value of a macro: " sym) sym)
+              (some? kind) v
+              :else (fail (str "Unable to resolve symbol: " sym " in this context") sym)))))
+
+(defn- nth-or-nil [xs i] (if (< i (count xs)) (nth xs i) nil))
+
+(defn- bind-vector [pattern value env ctx]
+  (let [items (if (or (nil? value) (vector? value)) value (vec value))]
+    (loop [ps (seq pattern) i 0 env env]
+      (if (nil? ps)
+        env
+        (let [p (first ps)]
+          (cond
+            (= p '&) (recur (nnext ps) i
+                            (bind-pattern (second ps) (seq (drop i items)) env ctx))
+            (= p :as) (recur (nnext ps) i (bind-pattern (second ps) value env ctx))
+            :else (recur (next ps) (inc i) (bind-pattern p (nth-or-nil items i) env ctx))))))))
+
+(defn- bind-map [pattern value env ctx]
+  (let [value (if (seq? value) (apply hash-map value) value)
+        defaults (:or pattern)
+        lookup-key (fn [sym k env]
+                     (let [v (get value k ::missing)]
+                       (if (= v ::missing)
+                         (if (contains? defaults sym) (ev (get defaults sym) env ctx) nil)
+                         v)))]
+    (reduce
+      (fn [env entry]
+        (let [k (first entry) v (second entry)]
+          (cond
+            (= k :or) env
+            (= k :as) (assoc env v value)
+            (contains? #{:keys :strs :syms} k)
+            (reduce (fn [env s]
+                      (let [local (symbol (name s))
+                            key (cond (= k :keys) (keyword (namespace s) (name s))
+                                      (= k :strs) (name s)
+                                      :else s)]
+                        (assoc env local (lookup-key local key env))))
+                    env v)
+            (and (keyword? k) (= (name k) "keys"))
+            (reduce (fn [env s]
+                      (let [local (symbol (name s))]
+                        (assoc env local (lookup-key local (keyword (namespace k) (name s)) env))))
+                    env v)
+            :else (bind-pattern k (let [x (get value v ::missing)]
+                                    (if (= x ::missing)
+                                      (if (and (symbol? k) (contains? defaults k)) (ev (get defaults k) env ctx) nil)
+                                      x))
+                                env ctx))))
+      env
+      (seq pattern))))
+
+(defn- bind-pattern [pattern value env ctx]
+  (cond
+    (symbol? pattern) (assoc env pattern value)
+    (vector? pattern) (bind-vector pattern value env ctx)
+    (map? pattern) (bind-map pattern value env ctx)
+    :else (fail (str "Unsupported binding form: " (pr-str pattern)) pattern)))
+
+(defn- bind-pairs [bindings env ctx]
+  (loop [pairs (partition 2 bindings) env env]
+    (if (empty? pairs)
+      env
+      (let [[p v] (first pairs)]
+        (recur (rest pairs) (bind-pattern p (ev v env ctx) env ctx))))))
+
+(defn- ev-let [form env ctx]
+  (ev-body (drop 2 form) (bind-pairs (second form) env ctx) ctx))
+
+(defn- ev-loop [form env ctx]
+  (let [bindings (second form)
+        patterns (map first (partition 2 bindings))
+        body (drop 2 form)]
+    (loop [env2 (bind-pairs bindings env ctx)]
+      (let [result (ev-body body env2 ctx)]
+        (if (recur-value? result)
+          (recur (reduce (fn [e [p v]] (bind-pattern p v e ctx))
+                         env (map vector patterns (::recur result))))
+          result)))))
+
+(defn- ev-try [form env ctx]
+  (let [parts (rest form)
+        body (remove #(and (seq? %) (contains? #{'catch 'finally} (first %))) parts)
+        catches (filter #(and (seq? %) (= 'catch (first %))) parts)
+        finally-body (some #(when (and (seq? %) (= 'finally (first %))) (rest %)) parts)]
+    (try
+      (if (seq catches)
+        (try
+          (ev-body body env ctx)
+          (catch Object e
+            (let [[_ _ local & handler] (first catches)]
+              (ev-body handler (assoc env local e) ctx))))
+        (ev-body body env ctx))
+      (finally
+        (when finally-body (ev-body finally-body env ctx))))))
+
+(defn- ev-for [bindings body env ctx]
+  (if (empty? bindings)
+    [(ev-body body env ctx)]
+    (let [[k v & more] bindings]
+      (cond
+        (= k :let) (ev-for more body (bind-pairs v env ctx) ctx)
+        (= k :when) (if (ev v env ctx) (ev-for more body env ctx) [])
+        (= k :while) (if (ev v env ctx) (ev-for more body env ctx) ::stop)
+        :else
+        (loop [xs (seq (ev v env ctx)) out []]
+          (if (nil? xs)
+            out
+            (let [result (ev-for more body (bind-pattern k (first xs) env ctx) ctx)]
+              (if (= result ::stop)
+                out
+                (recur (next xs) (into out result))))))))))
+
+(defn- thread [x forms last?]
+  (reduce (fn [acc f]
+            (if (seq? f)
+              (if last?
+                (with-meta (apply list (concat f [acc])) (meta f))
+                (with-meta (apply list (first f) acc (rest f)) (meta f)))
+              (list f acc)))
+          x forms))
+
+(defn core-macro
+  "Expansion of a core macro form, or nil when h is not one."
+  [h form]
+  (let [args (rest form)]
+    (cond
+      (= h "when") (list 'if (first args) (cons 'do (rest args)))
+      (= h "when-not") (list 'if (first args) nil (cons 'do (rest args)))
+      (= h "if-not") (list 'if (first args) (nth-or-nil (vec args) 2) (second args))
+      (= h "cond") (when (seq args)
+                     (list 'if (first args) (second args) (cons 'cond (drop 2 args))))
+      (= h "and") (cond (empty? args) true
+                        (empty? (rest args)) (first args)
+                        :else (let [g (gensym* "and__")]
+                                (list 'let [g (first args)] (list 'if g (cons 'and (rest args)) g))))
+      (= h "or") (cond (empty? args) nil
+                       (empty? (rest args)) (first args)
+                       :else (let [g (gensym* "or__")]
+                               (list 'let [g (first args)] (list 'if g g (cons 'or (rest args))))))
+      (= h "->") (thread (first args) (rest args) false)
+      (= h "->>") (thread (first args) (rest args) true)
+      (= h "as->") (let [[x nm & forms] args]
+                     (list 'let (vec (concat [nm x] (interleave (repeat nm) (butlast forms))))
+                           (if (seq forms) (last forms) nm)))
+      (contains? #{"cond->" "cond->>"} h)
+      (let [g (gensym* "cond__")
+            steps (map (fn [[test step]]
+                         (list 'if test (thread g [step] (= h "cond->>")) g))
+                       (partition 2 (rest args)))]
+        (list 'let (vec (concat [g (first args)] (interleave (repeat g) steps))) g))
+      (contains? #{"some->" "some->>"} h)
+      (let [g (gensym* "some__")
+            steps (map (fn [step] (list 'if (list 'nil? g) nil (thread g [step] (= h "some->>"))))
+                       (rest args))]
+        (list 'let (vec (concat [g (first args)] (interleave (repeat g) steps))) g))
+      (contains? #{"if-let" "if-some"} h)
+      (let [[[pattern value] then else] args
+            g (gensym* "temp__")]
+        (list 'let [g value]
+              (list 'if (if (= h "if-let") g (list 'some? g))
+                    (list 'let [pattern g] then)
+                    else)))
+      (contains? #{"when-let" "when-some"} h)
+      (list (if (= h "when-let") 'if-let 'if-some) (first args) (cons 'do (rest args)))
+      (= h "when-first")
+      (let [[[pattern xs] & body] args g (gensym* "xs__")]
+        (list 'when-let [g (list 'seq xs)] (list* 'let [pattern (list 'first g)] body)))
+      (= h "dotimes")
+      (let [[[i n] & body] args g (gensym* "n__")]
+        (list 'let [g n] (list 'loop [i 0] (list 'when (list '< i g) (cons 'do body) (list 'recur (list 'inc i))))))
+      (= h "doseq") (list 'do (list* 'for (first args) (rest args)) nil)
+      (= h "condp")
+      (let [[pred expr & clauses] args
+            g (gensym* "pred__") e (gensym* "expr__")
+            emit (fn emit [cs]
+                   (cond (empty? cs) (list 'throw (list 'ex-info (list 'str "No matching clause: " e) {}))
+                         (empty? (rest cs)) (first cs)
+                         :else (list 'if (list g (first cs) e) (second cs) (emit (drop 2 cs)))))]
+        (list 'let [g pred e expr] (emit clauses)))
+      (= h "case")
+      (let [[expr & clauses] args
+            g (gensym* "case__")
+            emit (fn emit [cs]
+                   (cond (empty? cs) (list 'throw (list 'ex-info (list 'str "No matching clause: " g) {}))
+                         (empty? (rest cs)) (first cs)
+                         :else (let [test (first cs)
+                                     check (if (seq? test)
+                                             (list 'contains? (list 'quote (set test)) g)
+                                             (list '= g (list 'quote test)))]
+                                 (list 'if check (second cs) (emit (drop 2 cs))))))]
+        (list 'let [g expr] (emit clauses)))
+      (= h "comment") nil
+      (= h "declare") nil
+      (= h "doto")
+      (let [g (gensym* "doto__")
+            steps (map (fn [step]
+                         (if (seq? step)
+                           (apply list (first step) g (rest step))
+                           (list step g)))
+                       (rest args))]
+        (list* 'let [g (first args)] (concat steps (list g))))
+      (= h "locking")
+      (let [g (gensym* "lock__")]
+        (list* 'let [g (first args)] (rest args)))
+      (= h "while")
+      (list 'loop []
+            (list 'when (first args)
+                  (cons 'do (concat (rest args) [(list 'recur)]))))
+      (= h "assert")
+      (list 'when-not (first args)
+            (list 'throw (list 'ex-info
+                               (if (next args)
+                                 (second args)
+                                 (list 'str "Assert failed: " (list 'pr-str (first args))))
+                               {})))
+      (= h "time") (cons 'do (rest args))
+      :else nil)))
+
+(defn- ev-def [form env ctx]
+  (let [h (str (first form))
+        nm (second form)]
+    (cond
+      (= h "defmacro")
+      (do (update-ns! ctx (:ns ctx) assoc-in [:macros (name nm)]
+                      (make-fn (cons 'fn (drop 2 form)) env ctx true))
+          nil)
+      (contains? #{"defn" "defn-"} h)
+      (do (update-ns! ctx (:ns ctx) assoc-in [:vals (name nm)]
+                      (make-fn (list* 'fn nm (drop 2 form)) env ctx false))
+          nil)
+      :else
+      (do (update-ns! ctx (:ns ctx) assoc-in [:vals (name nm)]
+                      (let [tail (drop 2 form)
+                            tail (if (and (string? (first tail)) (seq (rest tail))) (rest tail) tail)]
+                        (ev (first tail) env ctx)))
+          nil))))
+
+(defn- call [f args form]
+  (cond
+    (nil? f) (fail (str "Can't call nil: " (pr-str (first form))) form)
+    :else (apply f args)))
+
+(defn ev
+  "Evaluate form in env (a map of locals) within ctx."
+  [form env ctx]
+  (cond
+    (symbol? form) (resolve-value form env ctx)
+    (vector? form) (mapv #(ev % env ctx) form)
+    (map? form) (into {} (map (fn [[k v]] [(ev k env ctx) (ev v env ctx)]) form))
+    (set? form) (set (map #(ev % env ctx) form))
+    (and (seq? form) (empty? form)) form
+    (seq? form)
+    (let [head (first form)
+          h (when (and (symbol? head) (not (contains? env head)))
+              (let [ns (namespace head)]
+                (if (or (nil? ns) (contains? core-namespaces ns)) (name head) nil)))
+          user-macro (macro-fn ctx env head)]
+      (cond
+        user-macro
+        (ev (apply user-macro form env (rest form)) env ctx)
+        (= h "quote") (second form)
+        (= h "if") (if (ev (second form) env ctx)
+                     (ev (nth form 2) env ctx)
+                     (when (> (count form) 3) (ev (nth form 3) env ctx)))
+        (= h "do") (ev-body (rest form) env ctx)
+        (contains? #{"let" "let*"} h) (ev-let form env ctx)
+        (contains? #{"loop" "loop*"} h) (ev-loop form env ctx)
+        (= h "recur") {::recur (mapv #(ev % env ctx) (rest form))}
+        (contains? #{"fn" "fn*"} h) (make-fn form env ctx false)
+        (= h "letfn")
+        (let [cell (atom env)
+              env2 (reduce (fn [e [nm & tail]]
+                             (assoc e nm (fn [& args] (apply (get @cell nm) args))))
+                           env (second form))
+              env3 (reduce (fn [e [nm & tail]] (assoc e nm (make-fn (list* 'fn nm tail) env2 ctx false)))
+                           env2 (second form))]
+          (reset! cell env3)
+          (ev-body (drop 2 form) env3 ctx))
+        (= h "throw") (throw (ev (second form) env ctx))
+        (= h "try") (ev-try form env ctx)
+        (= h "var") (resolve-value (second form) env ctx)
+        (= h "for") (seq (ev-for (vec (second form)) (drop 2 form) env ctx))
+        (contains? #{"def" "defonce" "defn" "defn-" "defmacro"} h) (ev-def form env ctx)
+        (core-macro h form) (ev (core-macro h form) env ctx)
+        (and (symbol? head) (contains? dart-static-fns (str head)))
+        (call (get dart-static-fns (str head))
+              (map #(ev % env ctx) (rest form)) form)
+        (and (some? h) (str/starts-with? h "."))
+        (if-let [f (get dart-methods (dart-method-name h))]
+          (call f (map #(ev % env ctx) (rest form)) form)
+          (interop-error form))
+        (and (some? h) (or (str/ends-with? h ".") (= h "new") (= h "set!")))
+        (interop-error form)
+        :else
+        (let [f (ev head env ctx)]
+          (call f (map #(ev % env ctx) (rest form)) form))))
+    :else form))
+
+(defn- ev-body [forms env ctx]
+  (loop [forms (seq forms) result nil]
+    (if (nil? forms)
+      result
+      (recur (next forms) (ev (first forms) env ctx)))))
+
+(defn- arities
+  "[[params body] ...] of an fn form (after the fn symbol and optional name)."
+  [tail]
+  (let [tail (drop-while #(or (string? %) (map? %)) tail)]
+    (if (vector? (first tail))
+      [[(first tail) (rest tail)]]
+      (map (fn [a] [(first a) (rest a)]) tail))))
+
+(defn- fixed-count [params]
+  (count (take-while #(not= % '&) params)))
+
+(defn- make-fn
+  "A host function running an interpreted fn form. Macros take &form and
+  &env before their declared parameters."
+  [form env ctx macro?]
+  (let [named? (symbol? (second form))
+        nm (when named? (second form))
+        cases (vec (arities (if named? (drop 2 form) (rest form))))
+        cases (if macro? (mapv (fn [[params body]] [(into ['&form '&env] params) body]) cases) cases)
+        self (atom nil)
+        pick (fn [n]
+               (or (some (fn [[params body]]
+                           (when (and (not (some #{'&} params)) (= n (count params))) [params body]))
+                         cases)
+                   (some (fn [[params body]]
+                           (when (and (some #{'&} params) (>= n (fixed-count params))) [params body]))
+                         cases)
+                   (throw (ex-info (str "Wrong number of args (" (if macro? (- n 2) n) ") passed to "
+                                        (or nm "fn"))
+                                   {}))))
+        f (fn [& args]
+            (let [args (vec args)
+                  [params body] (pick (count args))
+                  env (if named? (assoc env nm @self) env)]
+              (loop [env2 (bind-vector params args env ctx)]
+                (let [result (ev-body body env2 ctx)]
+                  (if (recur-value? result)
+                    (recur (bind-vector params (::recur result) env ctx))
+                    result)))))]
+    (reset! self f)
+    f))
+
+;; ---------------------------------------------------------------------------
+;; Expansion
+;; ---------------------------------------------------------------------------
+
+(def ^:private special-names
+  #{"if" "if-not" "when" "when-not" "cond" "do" "let" "let*" "loop" "loop*" "recur"
+    "fn" "fn*" "quote" "throw" "try" "catch" "finally" "new" "set!" "def" "defonce"
+    "defn" "defn-" "ns" "case" "and" "or" "not" "doseq" "for" "lazy-seq" "comment"
+    "declare" "defrecord" "deftype" "defprotocol" "definterface" "extend-type" "reify" "var"
+    "->" "->>" "cond->" "cond->>" "some->" "some->>" "as->" "when-let" "if-let"
+    "when-some" "if-some" "when-first" "dotimes" "condp" "doto" "letfn" "binding"
+    "with-open" "assert" "time" "while" "delay" "await" "locking" "dosync"})
+
+(defn- normalize-symbol
+  "clojure.core/x for a special form or core macro becomes plain x: the
+  transpiler implements those by name."
+  [s]
+  (let [ns (namespace s)]
+    (cond
+      (and (contains? #{"clojure.core" "cljd.core"} ns) (contains? special-names (name s)))
+      (with-meta (symbol (name s)) (meta s))
+      (= ns "clojure.string") (with-meta (symbol "cljd.string" (name s)) (meta s))
+      (= ns "clojure.set") (with-meta (symbol "cljd.set" (name s)) (meta s))
+      :else s)))
+
+(defn- binding-symbols [pattern]
+  (set (filter #(and (symbol? %) (not= % '&)) (tree-seq coll? seq pattern))))
+
+(defn- add-locals [locals pattern]
+  (into locals (binding-symbols pattern)))
+
+(defn- copy-meta [from to]
+  (if (or (seq? to) (vector? to) (map? to) (set? to) (symbol? to))
+    (with-meta to (merge (meta from) (meta to)))
+    to))
+
+(declare expand)
+
+(defn- expand-all [forms locals ctx] (map #(expand % locals ctx) forms))
+
+(defn- expand-bindings [bindings locals ctx]
+  (loop [pairs (partition 2 bindings) out [] locals locals]
+    (if (empty? pairs)
+      [(with-meta out (meta bindings)) locals]
+      (let [[p v] (first pairs)]
+        (recur (rest pairs) (conj out p (expand v locals ctx)) (add-locals locals p))))))
+
+(defn- expand-fn-tail [tail locals ctx]
+  (if (vector? (first tail))
+    (cons (first tail) (expand-all (rest tail) (add-locals locals (first tail)) ctx))
+    (map (fn [arity]
+           (copy-meta arity (apply list (first arity)
+                                   (expand-all (rest arity) (add-locals locals (first arity)) ctx))))
+         tail)))
+
+(defn- call-macro [f form locals ctx]
+  (try
+    (apply f form (zipmap locals (repeat nil)) (rest form))
+    (catch Object e
+      (if (located? e)
+        (throw e)
+        (throw (ex-info (str "Error expanding " (first form) ": " (error-message e))
+                        (merge (select-keys (meta form) [:line :column :file])
+                               {:cljd2dart/located true})))))))
+
+(defn expand
+  "Expand user macros everywhere in form. locals is a set of local symbols."
+  [form locals ctx]
+  (cond
+    (symbol? form) (if (contains? locals form) form (normalize-symbol form))
+    (vector? form) (with-meta (mapv #(expand % locals ctx) form) (meta form))
+    (map? form) (with-meta (into {} (map (fn [[k v]] [(expand k locals ctx) (expand v locals ctx)]) form))
+                  (meta form))
+    (set? form) (with-meta (set (map #(expand % locals ctx) form)) (meta form))
+    (and (seq? form) (empty? form)) form
+    (seq? form)
+    (let [head (first form)
+          f (macro-fn ctx locals head)]
+      (if f
+        (let [result (call-macro f form locals ctx)
+              result (if (and (seq? result) (not (list? result))) (apply list result) result)]
+          (when (= result form) (fail "Macro expands to itself" form))
+          (expand (copy-meta form result) locals ctx))
+        (let [h (when (and (symbol? head) (not (contains? locals head))) (name (normalize-symbol head)))
+              h (when (and h (or (nil? (namespace head)) (contains? core-namespaces (namespace head)))) h)
+              head2 (if (symbol? head) (expand head locals ctx) (expand head locals ctx))
+              args (rest form)
+              rebuilt
+              (cond
+                (= h "quote") form
+                (contains? #{"let" "let*" "loop" "loop*" "binding" "with-open" "when-let" "if-let"
+                             "when-some" "if-some" "when-first" "dotimes"} h)
+                (let [[bindings locals2] (expand-bindings (first args) locals ctx)]
+                  (list* head2 bindings (expand-all (rest args) locals2 ctx)))
+                (contains? #{"fn" "fn*"} h)
+                (let [named? (symbol? (first args))
+                      locals2 (if named? (conj locals (first args)) locals)]
+                  (list* head2 (concat (when named? [(first args)])
+                                       (expand-fn-tail (if named? (rest args) args) locals2 ctx))))
+                (contains? #{"defn" "defn-" "defmacro"} h)
+                (let [[nm & tail] args
+                      prefix (take-while #(or (string? %) (map? %)) tail)
+                      body (drop (count prefix) tail)]
+                  (list* head2 nm (concat prefix (expand-fn-tail body (conj locals nm) ctx))))
+                (contains? #{"doseq" "for"} h)
+                (let [[bindings locals2]
+                      (loop [items (partition 2 (first args)) out [] locals locals]
+                        (if (empty? items)
+                          [(with-meta out (meta (first args))) locals]
+                          (let [[k v] (first items)]
+                            (if (keyword? k)
+                              (if (= k :let)
+                                (let [[b l] (expand-bindings v locals ctx)]
+                                  (recur (rest items) (conj out k b) l))
+                                (recur (rest items) (conj out k (expand v locals ctx)) locals))
+                              (recur (rest items) (conj out k (expand v locals ctx)) (add-locals locals k))))))]
+                  (list* head2 bindings (expand-all (rest args) locals2 ctx)))
+                (= h "letfn")
+                (let [names (map first (first args))
+                      locals2 (into locals names)]
+                  (list* head2
+                         (with-meta (mapv (fn [[nm & tail]]
+                                            (apply list nm (expand-fn-tail tail locals2 ctx)))
+                                          (first args))
+                           (meta (first args)))
+                         (expand-all (rest args) locals2 ctx)))
+                (= h "catch")
+                (let [[type local & body] args]
+                  (list* head2 type local (expand-all body (conj locals local) ctx)))
+                (= h "case")
+                (list* head2 (expand (first args) locals ctx)
+                       (map-indexed (fn [i x] (if (and (even? i) (seq (drop (inc i) (rest args))))
+                                                x (expand x locals ctx)))
+                                    (rest args)))
+                :else (list* head2 (expand-all args locals ctx)))]
+          (copy-meta form (apply list rebuilt)))))
+    :else form))
+
+;; ---------------------------------------------------------------------------
+;; Namespaces
+;; ---------------------------------------------------------------------------
+
+(defn- ns-path [n] (-> (str n) (str/replace "-" "_") (str/replace "." "/")))
+
+(defn- require-specs
+  "Normalized [lib & opts] specs of an ns form's :require/:require-macros."
+  [ns-form]
+  (for [clause (drop 2 ns-form)
+        :when (and (seq? clause) (contains? #{:require :require-macros} (first clause)))
+        spec (rest clause)]
+    (if (sequential? spec) (vec spec) [spec])))
+
+(defn- user-lib? [lib]
+  (and (symbol? lib) (not (contains? builtin-namespaces (str lib)))))
+
+(defn register-requires!
+  "Record aliases and refers of specs in namespace ns."
+  [ctx ns specs]
+  (doseq [spec specs]
+    (let [lib (first spec)
+          opts (apply hash-map (rest spec))
+          lib-name (str lib)
+          target (cond (= lib-name "clojure.string") "cljd.string"
+                       (= lib-name "clojure.set") "cljd.set"
+                       :else lib-name)]
+      (when (symbol? lib)
+        (when-let [a (:as opts)] (update-ns! ctx ns assoc-in [:aliases (str a)] target))
+        (let [refer (:refer opts)]
+          (cond
+            (= refer :all)
+            (let [record (ns-record ctx target)]
+              (doseq [nm (concat (keys (:macros record)) (keys (:vals record)))]
+                (update-ns! ctx ns assoc-in [:refers nm] target)))
+            (sequential? refer)
+            (doseq [s refer] (update-ns! ctx ns assoc-in [:refers (str s)] target))))
+        (doseq [s (:refer-macros opts)] (update-ns! ctx ns assoc-in [:refers (str s)] target))))))
+
+(defn- def-names [forms]
+  (set (for [form forms
+             :when (and (seq? form) (contains? #{'def 'defonce 'defn 'defn- 'defmacro} (first form))
+                        (symbol? (second form)))]
+         (name (second form)))))
+
+(defn- has-syntax-quote?
+  "True when text contains a syntax quote outside strings, comments and
+  character literals. Such files need a preliminary read so that syntax quote
+  can qualify names defined later in the same file."
+  [text]
+  (let [n (count text)]
+    (loop [i 0]
+      (if (>= i n)
+        false
+        (let [c (subs text i (inc i))]
+          (cond
+            (= c "\"")
+            (recur (loop [j (inc i)]
+                     (if (>= j n)
+                       n
+                       (let [d (subs text j (inc j))]
+                         (cond
+                           (= d "\\") (recur (+ j 2))
+                           (= d "\"") (inc j)
+                           :else (recur (inc j)))))))
+
+            (= c ";")
+            (let [j (str/index-of text "\n" i)]
+              (recur (if (nil? j) n (inc j))))
+
+            (= c "\\")
+            (recur (+ i 2))
+
+            (= c "`") true
+
+            :else (recur (inc i))))))))
+
+(defn- reader-options
+  "Reader options for namespace ns: syntax quote qualifies the namespace's
+  own definitions and referred names, as Clojure does."
+  [ctx ns defs]
+  {:ns ns
+   :aliases (:aliases (ns-record ctx ns))
+   :resolve (fn [sym]
+              (let [nm (name sym)
+                    referred (get (:refers (ns-record ctx ns)) nm)]
+                (cond
+                  (contains? defs nm) (symbol ns nm)
+                  referred (symbol referred nm)
+                  :else nil)))})
+
+(defn- with-file [form file]
+  (if (or (seq? form) (vector? form) (map? form) (symbol? form))
+    (vary-meta form assoc :file file)
+    form))
+
+(defn- strip-requires
+  "The ns form without :require-macros and without macro-only namespaces."
+  [ns-form macro-only]
+  (copy-meta ns-form
+    (apply list (keep (fn [clause]
+                        (cond
+                          (not (seq? clause)) clause
+                          (= :require-macros (first clause)) nil
+                          (= :require (first clause))
+                          (copy-meta clause
+                            (apply list :require
+                                   (remove #(contains? macro-only (str (if (sequential? %) (first %) %)))
+                                           (rest clause))))
+                          :else clause))
+                      ns-form))))
+
+(defn- top-level
+  "Process one top-level form of namespace ns: define macros and helpers in
+  the interpreter, and return the expanded form (nil when nothing remains)."
+  [ctx form compile-time-only?]
+  (let [h (when (and (seq? form) (symbol? (first form))) (str (first form)))]
+    (cond
+      (= h "defmacro")
+      (do (ev form {} ctx) nil)
+
+      compile-time-only?
+      (do (ev (expand form #{} ctx) {} ctx) nil)
+
+      (contains? #{"defn" "defn-"} h)
+      (let [expanded (expand form #{} ctx)]
+        ;; Keep the function usable from later macros.
+        (try (ev expanded {} ctx) (catch Object _ nil))
+        expanded)
+
+      (contains? #{"def" "defonce"} h)
+      (let [expanded (expand form #{} ctx)]
+        (try (ev expanded {} ctx) (catch Object _ nil))
+        expanded)
+
+      :else (expand form #{} ctx))))
+
+(defn- dirname [path]
+  (let [i (str/last-index-of path "/")]
+    (cond (nil? i) "." (= i 0) "/" :else (subs path 0 i))))
+
+(defn source-roots
+  "Roots searched for namespaces: extra roots, the entry file's source root
+  (inferred from its ns), and its directory."
+  [extra entry-path entry-ns]
+  (let [suffix (str "/" (ns-path entry-ns) ".cljd")
+        inferred (when (str/ends-with? entry-path suffix)
+                   (subs entry-path 0 (- (count entry-path) (dec (count suffix)))))]
+    (vec (distinct (remove nil? (concat extra [inferred (dirname entry-path)]))))))
+
+(defn- locate [roots read-file lib]
+  (first (for [root roots
+               ext [".cljd" ".cljc" ".clj"]
+               :let [path (str (str/replace root #"/$" "") "/" (ns-path lib) ext)
+                     text (read-file path)]
+               :when (some? text)]
+           [path text])))
+
+(defn- load-namespace!
+  "Load namespace ns from text (file path file). Returns its expanded forms."
+  [loader ns file text]
+  (let [{:keys [ctx roots read-file active modules macro-only]} loader
+        ctx (assoc ctx :ns ns)
+        compile-time-only? (str/ends-with? file ".clj")
+        head (r/read-one text {:ns ns})
+        ns-form (when (and (seq? head) (= 'ns (first head))) head)
+        specs (when ns-form (require-specs ns-form))]
+    (update-ns! ctx ns identity)
+    (doseq [spec specs :let [lib (first spec)] :when (user-lib? lib)]
+      (let [lib-name (str lib)]
+        (when (some #{lib-name} @active)
+          (fail (str "Namespace dependency cycle: " (str/join " -> " (conj @active lib-name))) ns-form))
+        (when-not (or (contains? @modules lib-name) (contains? @macro-only lib-name))
+          (let [[path lib-text] (or (locate roots read-file lib)
+                                    (fail (str "Cannot find namespace " lib-name) (with-file ns-form file)))]
+            (swap! active conj lib-name)
+            (let [forms (load-namespace! loader lib-name path lib-text)]
+              (if (str/ends-with? path ".clj")
+                (swap! macro-only conj lib-name)
+                (swap! modules assoc lib-name {:file path :text lib-text :forms forms})))
+            (swap! (:ordered loader) (fn [o] (if (str/ends-with? path ".clj") o (conj o lib-name))))
+            (swap! active pop)))))
+    (register-requires! ctx ns specs)
+    (let [preliminary (when (has-syntax-quote? text)
+                        (r/read-all text {:ns ns :aliases (:aliases (ns-record ctx ns))}))
+          forms (r/read-all text (reader-options ctx ns (def-names preliminary)))]
+      (vec (keep (fn [form]
+                   (let [form (with-file form file)]
+                     (try
+                       (if (and (seq? form) (= 'ns (first form)))
+                         (when-not compile-time-only?
+                           (with-file (strip-requires form @macro-only) file))
+                         (when-let [x (top-level ctx form compile-time-only?)]
+                           (with-file x file)))
+                       (catch Object e
+                         (if (located? e)
+                           (throw e)
+                           (throw (ex-info (error-message e)
+                                           (merge {:file file} (select-keys (meta form) [:line :column])
+                                                  (select-keys (ex-data e) [:line :column])
+                                                  {:cljd2dart/located true}))))))))
+                 forms)))))
+
+(defn- tag-ns [forms ns]
+  (mapv #(if (or (seq? %) (vector? %) (map? %) (symbol? %)) (vary-meta % assoc :cljd/ns ns) %) forms))
+
+(defn load-program
+  "Read and expand a program. opts: :source (entry text), :path (entry path,
+  absolute, or \"-\"), :roots (extra roots), :read-file (fn [path] text-or-nil).
+  Returns {:entry :forms :sources :modules :files}."
+  [{:keys [source path roots read-file]}]
+  (let [head (r/read-one source)
+        entry (if (and (seq? head) (= 'ns (first head))) (str (second head)) "user")
+        state (new-state)
+        all-roots (source-roots roots (if (= path "-") "./-" path) entry)
+        files (atom (if (= path "-") [] [path]))
+        loader {:ctx {:state state :ns entry}
+                :roots all-roots
+                :read-file (fn [p] (let [t (read-file p)] (when (some? t) (swap! files conj p)) t))
+                :active (atom [entry])
+                :modules (atom {})
+                :macro-only (atom #{})
+                :ordered (atom [])}
+        entry-forms (load-namespace! loader entry path source)
+        modules @(:modules loader)
+        ordered @(:ordered loader)]
+    {:entry entry
+     :forms (vec (concat (mapcat #(tag-ns (get-in modules [% :forms]) %) ordered)
+                         (tag-ns entry-forms entry)))
+     :roots all-roots
+     :files (vec (distinct @files))
+     :sources (into {} (map (fn [n] [(get-in modules [n :file]) (get-in modules [n :text])]) ordered))
+     :modules (conj (mapv (fn [n] {:name n :file (get-in modules [n :file])}) ordered)
+                    {:name entry :file path})}))
+
+;; ---------------------------------------------------------------------------
+;; REPL sessions
+;; ---------------------------------------------------------------------------
+
+(defn new-session
+  "An incremental expander for the REPL. Macros and namespaces persist."
+  [roots read-file]
+  {:ctx {:state (new-state)} :ns (atom "user") :roots roots :read-file read-file
+   :modules (atom {}) :macro-only (atom #{}) :active (atom []) :ordered (atom [])})
+
+(defn- session-loader [session]
+  (assoc session :ctx (assoc (:ctx session) :ns @(:ns session))))
+
+(defn- load-libs!
+  "Load required user namespaces. Returns [[:module ns forms] ...] for newly
+  loaded ClojureDart namespaces (dependencies first) and the specs that still
+  matter to the Dart side."
+  [session specs]
+  (let [loader (session-loader session)
+        ns @(:ns session)
+        fresh (atom [])]
+    (doseq [spec specs :let [lib (first spec)] :when (user-lib? lib)]
+      (let [lib-name (str lib)]
+        (when-not (or (contains? @(:modules session) lib-name) (contains? @(:macro-only session) lib-name))
+          (let [[path text] (or (locate (:roots session) (:read-file session) lib)
+                                (throw (ex-info (str "Cannot find namespace " lib-name) {})))]
+            (reset! (:ordered session) [])
+            (reset! (:active session) [ns lib-name])
+            (let [forms (load-namespace! loader lib-name path text)]
+              (if (str/ends-with? path ".clj")
+                (swap! (:macro-only session) conj lib-name)
+                (do (swap! (:modules session) assoc lib-name {:file path :forms forms})
+                    (swap! (:ordered session) conj lib-name)))
+              (swap! fresh into @(:ordered session)))))))
+    (register-requires! (:ctx loader) ns specs)
+    [(mapv (fn [n] [:module n (tag-ns (get-in @(:modules session) [n :forms]) n)]) @fresh)
+     (remove #(contains? @(:macro-only session) (str (first %))) specs)]))
+
+(defn- unquote-spec [x]
+  (let [x (if (and (seq? x) (= 'quote (first x))) (second x) x)]
+    (if (sequential? x) (vec x) [x])))
+
+(defn repl-forms
+  "Expand the forms of text. Returns [[:form f] | [:macro \"ns/name\"] |
+  [:module ns forms] ...]."
+  [session text]
+  (let [ns @(:ns session)
+        ctx (assoc (:ctx session) :ns ns)
+        record (ns-record ctx ns)
+        defs (set (concat (keys (:vals record)) (keys (:macros record))))
+        forms (r/read-all text (reader-options ctx ns defs))]
+    (vec
+      (mapcat
+        (fn [form]
+          (let [ctx (assoc (:ctx session) :ns @(:ns session))
+                h (when (and (seq? form) (symbol? (first form))) (str (first form)))]
+            (cond
+              (= h "ns")
+              (let [target (str (second form))
+                    _ (reset! (:ns session) target)
+                    _ (update-ns! ctx target identity)
+                    [modules _] (load-libs! session (require-specs form))]
+                (conj modules [:form (strip-requires form @(:macro-only session))]))
+
+              (= h "require")
+              (let [specs (map unquote-spec (rest form))
+                    [modules kept] (load-libs! session specs)]
+                (conj modules
+                      (if (seq kept)
+                        [:form (copy-meta form (apply list 'require (map #(list 'quote %) kept)))]
+                        [:echo "nil"])))
+
+              (= h "defmacro")
+              (do (ev form {} ctx) [[:macro (str (:ns ctx) "/" (second form))]])
+
+              :else
+              [[:form (top-level ctx form false)]])))
+        forms))))

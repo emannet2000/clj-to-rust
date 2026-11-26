@@ -1,0 +1,515 @@
+(ns cljd2dart.reader
+  "A Clojure reader written in the portable subset that cljd2dart compiles, so
+  the transpiler can read (and compile) itself without ClojureDart or a JVM.
+
+  Every list, vector, map and set gets {:line :column} metadata (1-based),
+  including forms the reader builds itself ('x, @x, #(...), `x). Syntax quote
+  is expanded at read time, as in Clojure.
+
+  Options:
+    :ns       current namespace name (string), for ::kw and syntax quote
+    :aliases  {alias-string ns-string}, for ::alias/kw and syntax quote
+    :resolve  (fn [sym] qualified-sym-or-nil), used by syntax quote for
+              unqualified symbols; nil leaves them unqualified
+    :features set of reader-conditional keywords (default #{:cljd})"
+  (:require [cljd.string :as str]))
+
+(def ^:private gensym-counter (atom 0))
+
+(defn- next-id [] (swap! gensym-counter inc))
+
+;; ---------------------------------------------------------------------------
+;; Reader state
+;; ---------------------------------------------------------------------------
+
+(defn- line-starts [s]
+  (loop [i 0 out [0]]
+    (let [j (str/index-of s "\n" i)]
+      (if (nil? j) out (recur (inc j) (conj out (inc j)))))))
+
+(defn make-reader
+  "A reader over source text s."
+  [s opts]
+  {:s s :n (count s) :pos (atom 0) :lines (line-starts s) :opts (or opts {})
+   :fn-args (atom nil) :gensyms (atom nil)})
+
+(defn position
+  "[line column] (1-based) of offset i."
+  [r i]
+  (let [lines (:lines r)]
+    (loop [lo 0 hi (dec (count lines))]
+      (if (< lo hi)
+        (let [mid (quot (+ lo hi 1) 2)]
+          (if (<= (nth lines mid) i) (recur mid hi) (recur lo (dec mid))))
+        [(inc lo) (inc (- i (nth lines lo)))]))))
+
+(defn- fail [r i msg]
+  (let [[line column] (position r i)]
+    (throw (ex-info msg {:cljd2dart/reader true :line line :column column}))))
+
+(defn- ch-at [r i]
+  (when (< i (:n r)) (subs (:s r) i (inc i))))
+
+(defn- peek-ch [r] (ch-at r @(:pos r)))
+
+(defn- next-ch! [r]
+  (let [i @(:pos r)]
+    (when (< i (:n r))
+      (reset! (:pos r) (inc i))
+      (subs (:s r) i (inc i)))))
+
+(defn- whitespace? [c]
+  (contains? #{" " "\t" "\n" "\r" "," "\f"} c))
+
+(def ^:private terminators
+  #{"\"" ";" "@" "^" "`" "~" "(" ")" "[" "]" "{" "}" "\\"})
+
+(defn- terminator? [c] (or (whitespace? c) (contains? terminators c)))
+
+(defn- positioned [r start form]
+  (let [[line column] (position r start)]
+    (with-meta form (assoc (or (meta form) {}) :line line :column column))))
+
+;; Sentinels are unique objects, compared with identical?: any keyword could
+;; appear in the source being read (this file reads itself).
+;; Atoms, not (Object.): Dart canonicalizes const Object() instances.
+(def ^:private eof (atom :eof))
+(def ^:private nothing (atom :nothing))
+(def ^:private splice-key (atom :splice))
+
+(declare read-form* skip-space!)
+
+(defn- read-token! [r]
+  (let [start @(:pos r)]
+    (loop []
+      (let [c (peek-ch r)]
+        (when (and c (not (terminator? c)))
+          (next-ch! r)
+          (recur))))
+    (subs (:s r) start @(:pos r))))
+
+;; ---------------------------------------------------------------------------
+;; Tokens: numbers, symbols, keywords
+;; ---------------------------------------------------------------------------
+
+(defn- digit-value [c]
+  (let [i (str/index-of "0123456789abcdefghijklmnopqrstuvwxyz" (str/lower-case c))]
+    i))
+
+(defn- parse-integer [r start digits radix]
+  (loop [i 0 acc 0]
+    (if (>= i (count digits))
+      acc
+      (let [d (digit-value (subs digits i (inc i)))]
+        (when (or (nil? d) (>= d radix))
+          (fail r start (str "Invalid number: " digits)))
+        (recur (inc i) (+ (* acc radix) d))))))
+
+(defn- parse-number [r start token]
+  (let [negative? (str/starts-with? token "-")
+        body (if (or negative? (str/starts-with? token "+")) (subs token 1) token)
+        sign (fn [x] (if negative? (- x) x))
+        body (if (or (str/ends-with? body "N") (str/ends-with? body "M"))
+               (subs body 0 (dec (count body)))
+               body)]
+    (cond
+      (or (str/starts-with? body "0x") (str/starts-with? body "0X"))
+      (sign (parse-integer r start (subs body 2) 16))
+
+      (str/includes? body "r")
+      (let [i (str/index-of body "r")]
+        (sign (parse-integer r start (subs body (inc i))
+                             (parse-integer r start (subs body 0 i) 10))))
+
+      (str/includes? body "/")
+      (let [i (str/index-of body "/")]
+        (sign (/ (parse-integer r start (subs body 0 i) 10)
+                 (parse-integer r start (subs body (inc i)) 10))))
+
+      (or (str/includes? body ".") (str/includes? body "e") (str/includes? body "E"))
+      (let [x (double/tryParse body)]
+        (when (nil? x) (fail r start (str "Invalid number: " token)))
+        (sign x))
+
+      :else (sign (parse-integer r start body 10)))))
+
+(defn- number-token? [token]
+  (let [c (subs token 0 1)
+        c (if (and (contains? #{"+" "-"} c) (> (count token) 1)) (subs token 1 2) c)]
+    (contains? #{"0" "1" "2" "3" "4" "5" "6" "7" "8" "9"} c)))
+
+(defn- split-symbol [token]
+  (let [i (str/index-of token "/")]
+    (if (or (nil? i) (= token "/") (= i 0) (= i (dec (count token))))
+      [nil token]
+      [(subs token 0 i) (subs token (inc i))])))
+
+(defn- read-keyword [r start token]
+  (let [opts (:opts r)]
+    (if (str/starts-with? token "::")
+      (let [[ns nm] (split-symbol (subs token 2))]
+        (if ns
+          (let [full (get (:aliases opts) ns)]
+            (when-not full (fail r start (str "Invalid keyword: unknown alias " ns)))
+            (keyword full nm))
+          (keyword (or (:ns opts) "user") nm)))
+      (let [[ns nm] (split-symbol (subs token 1))]
+        (when (= nm "") (fail r start "Invalid keyword: :"))
+        (if ns (keyword ns nm) (keyword nm))))))
+
+(defn- anon-arg [r start token]
+  (let [args (:fn-args r)
+        n (cond (= token "%") 1
+                (= token "%&") -1
+                :else (let [d (subs token 1)]
+                        (when-not (number-token? d)
+                          (fail r start (str "Invalid argument literal: " token)))
+                        (parse-integer r start d 10)))]
+    (or (get @args n)
+        (let [sym (symbol (str (if (= n -1) "rest" (str "p" n)) "__" (next-id) "#"))]
+          (swap! args assoc n sym)
+          sym))))
+
+(defn- interpret-token [r start token]
+  (cond
+    (= token "nil") nil
+    (= token "true") true
+    (= token "false") false
+    (number-token? token) (parse-number r start token)
+    (str/starts-with? token ":") (read-keyword r start token)
+    (and @(:fn-args r) (str/starts-with? token "%")) (anon-arg r start token)
+    :else (let [[ns nm] (split-symbol token)]
+            (if ns (symbol ns nm) (symbol nm)))))
+
+;; ---------------------------------------------------------------------------
+;; Strings and characters
+;; ---------------------------------------------------------------------------
+
+(defn- read-unicode [r start digits]
+  (String/fromCharCode (parse-integer r start digits 16)))
+
+(defn- read-string* [r start]
+  (let [sb (StringBuffer.)]
+    (loop []
+      (let [c (next-ch! r)]
+        (cond
+          (nil? c) (fail r start "Unterminated string")
+          (= c "\"") (.toString sb)
+          (= c "\\")
+          (let [e (next-ch! r)]
+            (cond
+              (= e "n") (.write sb "\n")
+              (= e "t") (.write sb "\t")
+              (= e "r") (.write sb "\r")
+              (= e "b") (.write sb "\b")
+              (= e "f") (.write sb "\f")
+              (= e "\"") (.write sb "\"")
+              (= e "\\") (.write sb "\\")
+              (= e "u") (let [i @(:pos r)]
+                          (reset! (:pos r) (+ i 4))
+                          (.write sb (read-unicode r start (subs (:s r) i (+ i 4)))))
+              :else (fail r start (str "Unsupported escape character: \\" e)))
+            (recur))
+          :else (do (.write sb c) (recur)))))))
+
+(defn- read-regex [r start]
+  (let [sb (StringBuffer.)]
+    (loop []
+      (let [c (next-ch! r)]
+        (cond
+          (nil? c) (fail r start "Unterminated regex")
+          (= c "\"") (positioned r start (list 're-pattern (.toString sb)))
+          (= c "\\") (do (.write sb c) (.write sb (or (next-ch! r) "")) (recur))
+          :else (do (.write sb c) (recur)))))))
+
+(def ^:private named-chars
+  {"newline" "\n" "space" " " "tab" "\t" "return" "\r" "backspace" "\b"
+   "formfeed" "\f"})
+
+(defn- read-char [r start]
+  ;; The first character is always part of the literal, even a delimiter.
+  (let [first-ch (next-ch! r)
+        token (str first-ch (read-token! r))]
+    (cond
+      (nil? first-ch) (fail r start "Incomplete character literal")
+      (= (count token) 1) token
+      (contains? named-chars token) (get named-chars token)
+      (and (str/starts-with? token "u") (= (count token) 5)) (read-unicode r start (subs token 1))
+      :else (fail r start (str "Unsupported character: \\" token)))))
+
+;; ---------------------------------------------------------------------------
+;; Collections
+;; ---------------------------------------------------------------------------
+
+(defn- read-items
+  "Read forms up to closing delimiter close, splicing #?@ results."
+  [r start close]
+  (loop [out []]
+    (skip-space! r)
+    (let [c (peek-ch r)]
+      (cond
+        (nil? c) (fail r start (str "EOF while reading, expected " close))
+        (= c close) (do (next-ch! r) out)
+        :else (let [x (read-form* r)]
+                (cond
+                  (identical? x nothing) (recur out)
+                  (and (map? x) (contains? x splice-key)) (recur (into out (get x splice-key)))
+                  :else (recur (conj out x))))))))
+
+(defn- read-map [r start items]
+  (when (odd? (count items))
+    (fail r start "Map literal must contain an even number of forms"))
+  ;; Insertion order, like Clojure's reader for small maps.
+  (positioned r start (reduce (fn [m kv] (assoc m (first kv) (second kv))) {} (partition 2 items))))
+
+;; ---------------------------------------------------------------------------
+;; Syntax quote
+;; ---------------------------------------------------------------------------
+
+(def ^:private special-symbols
+  #{"def" "if" "do" "let*" "quote" "var" "fn*" "loop*" "recur" "throw" "try"
+    "catch" "finally" "new" "set!" "." "&" "letfn*" "case*" "deftype*" "reify*"
+    "monitor-enter" "monitor-exit" "import*"})
+
+(defn- unquote? [form]
+  (and (seq? form) (seq form) (= (first form) 'clojure.core/unquote)))
+
+(defn- unquote-splicing? [form]
+  (and (seq? form) (seq form) (= (first form) 'clojure.core/unquote-splicing)))
+
+(defn- qualify [r sym]
+  (let [opts (:opts r)
+        ns (namespace sym)
+        nm (name sym)]
+    (cond
+      ns (if-let [full (get (:aliases opts) ns)] (symbol full nm) sym)
+      (contains? special-symbols nm) sym
+      (str/ends-with? nm "#")
+      (or (get @(:gensyms r) sym)
+          (let [g (symbol (str (subs nm 0 (dec (count nm))) "__" (next-id) "__auto__"))]
+            (swap! (:gensyms r) assoc sym g)
+            g))
+      ;; Interop forms stay as written.
+      (or (str/starts-with? nm ".") (str/ends-with? nm ".")) sym
+      :else (or (when-let [resolve (:resolve opts)] (resolve sym)) sym))))
+
+(declare syntax-quote)
+
+(defn- sq-items [r xs]
+  (map (fn [x]
+         (cond
+           (unquote? x) (list 'cljd.core/list (second x))
+           (unquote-splicing? x) (second x)
+           :else (list 'cljd.core/list (syntax-quote r x))))
+       xs))
+
+(defn- sq-concat [r xs]
+  (list 'cljd.core/seq (apply list 'cljd.core/concat (sq-items r xs))))
+
+(defn syntax-quote
+  "The form that builds form, with symbols qualified and x# replaced."
+  [r form]
+  (cond
+    (symbol? form) (list 'quote (qualify r form))
+    (unquote? form) (second form)
+    (unquote-splicing? form) (throw (ex-info "unquote-splicing used outside of a list" {}))
+    (and (seq? form) (empty? form)) (list 'cljd.core/list)
+    (seq? form) (sq-concat r form)
+    (vector? form) (list 'cljd.core/apply 'cljd.core/vector (sq-concat r form))
+    (map? form) (list 'cljd.core/apply 'cljd.core/hash-map (sq-concat r (apply concat (seq form))))
+    (set? form) (list 'cljd.core/set (sq-concat r (seq form)))
+    (or (keyword? form) (string? form) (number? form) (nil? form) (true? form) (false? form)) form
+    :else (list 'quote form)))
+
+;; ---------------------------------------------------------------------------
+;; Dispatch
+;; ---------------------------------------------------------------------------
+
+(defn- normalize-meta [r start m]
+  (cond
+    (map? m) m
+    (keyword? m) {m true}
+    (or (symbol? m) (string? m)) {:tag m}
+    :else (fail r start "Metadata must be a symbol, keyword, string or map")))
+
+(defn- read-required [r start what]
+  (let [x (read-form* r)]
+    (cond
+      (identical? x eof) (fail r start (str "EOF while reading " what))
+      (identical? x nothing) (read-required r start what)
+      :else x)))
+
+(defn- read-conditional [r start]
+  (let [splice? (= (peek-ch r) "@")
+        _ (when splice? (next-ch! r))
+        _ (skip-space! r)
+        _ (when-not (= (next-ch! r) "(")
+            (fail r start "Reader conditional body must be a list"))
+        items (read-items r start ")")
+        features (or (:features (:opts r)) #{:cljd})]
+    (when (odd? (count items))
+      (fail r start "Reader conditional requires an even number of forms"))
+    (loop [pairs (partition 2 items)]
+      (if (empty? pairs)
+        nothing
+        (let [[feature form] (first pairs)]
+          (if (or (contains? features feature) (= feature :default))
+            (if splice? {splice-key (vec form)} form)
+            (recur (rest pairs))))))))
+
+(defn- read-fn-literal [r start]
+  (when @(:fn-args r) (fail r start "Nested #()s are not allowed"))
+  (reset! (:fn-args r) {})
+  (let [body (positioned r start (apply list (read-items r start ")")))
+        args @(:fn-args r)
+        _ (reset! (:fn-args r) nil)
+        n (reduce max 0 (filter pos? (keys args)))
+        params (vec (map (fn [i] (or (get args i) (symbol (str "p" i "__" (next-id) "#"))))
+                         (range 1 (inc n))))
+        params (if-let [more (get args -1)] (conj params '& more) params)]
+    (positioned r start (list 'fn* params body))))
+
+(defn- read-namespaced-map [r start]
+  (let [auto? (= (peek-ch r) ":")
+        _ (when auto? (next-ch! r))
+        token (read-token! r)
+        ns (cond
+             (and auto? (= token "")) (or (:ns (:opts r)) "user")
+             auto? (or (get (:aliases (:opts r)) token)
+                       (fail r start (str "Unknown alias " token)))
+             :else token)
+        _ (skip-space! r)
+        _ (when-not (= (next-ch! r) "{") (fail r start "Namespaced map must specify a map"))
+        items (read-items r start "}")]
+    (read-map r start
+              (map-indexed (fn [i x]
+                             (if (and (even? i) (keyword? x) (nil? (namespace x)))
+                               (keyword ns (name x))
+                               (if (and (even? i) (keyword? x) (= (namespace x) "_"))
+                                 (keyword (name x))
+                                 x)))
+                           items))))
+
+(defn- read-dispatch [r start]
+  (let [c (next-ch! r)]
+    (cond
+      (nil? c) (fail r start "EOF while reading dispatch macro")
+      (= c "(") (read-fn-literal r start)
+      (= c "{") (positioned r start (set (read-items r start "}")))
+      (= c "\"") (read-regex r start)
+      (= c "'") (positioned r start (list 'var (read-required r start "var")))
+      (= c "_") (do (read-required r start "discarded form") nothing)
+      (= c "?") (read-conditional r start)
+      (= c ":") (read-namespaced-map r start)
+      (= c "!") (do (loop [] (let [x (next-ch! r)] (when (and x (not= x "\n")) (recur)))) nothing)
+      (= c "#") (let [token (read-token! r)]
+                  (cond (= token "Inf") double/infinity
+                        (= token "-Inf") double/negativeInfinity
+                        (= token "NaN") double/nan
+                        :else (fail r start (str "Unknown symbolic value: ##" token))))
+      :else
+      ;; Tagged literal: #tag form. The form keeps the tag in its metadata,
+      ;; e.g. #dart [...] for a Dart list literal.
+      (let [_ (reset! (:pos r) (dec @(:pos r)))
+            tag (read-token! r)
+            form (read-required r start (str "#" tag))]
+        (if (or (seq? form) (vector? form) (map? form) (set? form) (symbol? form))
+          (vary-meta form assoc :cljd2dart/tag tag)
+          (fail r start (str "No reader function for tag " tag)))))))
+
+(defn- read-form* [r]
+  (skip-space! r)
+  (let [start @(:pos r)
+        c (next-ch! r)]
+    (cond
+      (nil? c) eof
+      (= c "(") (positioned r start (apply list (read-items r start ")")))
+      (= c "[") (positioned r start (read-items r start "]"))
+      (= c "{") (read-map r start (read-items r start "}"))
+      (contains? #{")" "]" "}"} c) (fail r start (str "Unmatched delimiter: " c))
+      (= c "\"") (read-string* r start)
+      (= c "\\") (read-char r start)
+      (= c "'") (positioned r start (list 'quote (read-required r start "quoted form")))
+      (= c "@") (positioned r start (list 'deref (read-required r start "deref")))
+      (= c "~")
+      (if (= (peek-ch r) "@")
+        (do (next-ch! r)
+            (positioned r start (list 'clojure.core/unquote-splicing (read-required r start "unquote"))))
+        (positioned r start (list 'clojure.core/unquote (read-required r start "unquote"))))
+      (= c "`")
+      (let [outer @(:gensyms r)
+            _ (when (nil? outer) (reset! (:gensyms r) {}))
+            form (read-required r start "syntax quote")
+            result (syntax-quote r form)]
+        (when (nil? outer) (reset! (:gensyms r) nil))
+        (if (and (seq? result) (seq result)) (positioned r start result) result))
+      (= c "^")
+      (let [m (normalize-meta r start (read-required r start "metadata"))
+            target (read-required r start "form with metadata")]
+        (if (or (seq? target) (vector? target) (map? target) (set? target) (symbol? target))
+          (with-meta target (merge (meta target) m))
+          (fail r start "Metadata can only be applied to symbols and collections")))
+      (= c "#") (read-dispatch r start)
+      :else (do (reset! (:pos r) start)
+                (interpret-token r start (read-token! r))))))
+
+(defn- skip-space! [r]
+  (loop []
+    (let [c (peek-ch r)]
+      (cond
+        (nil? c) nil
+        (whitespace? c) (do (next-ch! r) (recur))
+        (= c ";") (do (loop [] (let [x (next-ch! r)] (when (and x (not= x "\n")) (recur))))
+                      (recur))
+        :else nil))))
+
+;; ---------------------------------------------------------------------------
+;; Entry points
+;; ---------------------------------------------------------------------------
+
+(defn read-next
+  "Read the next form, or the end-of-input sentinel (test it with eof?)."
+  [r]
+  (loop []
+    (let [x (read-form* r)]
+      (if (identical? x nothing) (recur) x))))
+
+(defn eof? [x] (identical? x eof))
+
+(defn read-all
+  "Read every top-level form of source text s."
+  ([s] (read-all s nil))
+  ([s opts]
+   (let [r (make-reader s opts)]
+     (loop [out []]
+       (let [x (read-next r)]
+         (if (eof? x) out (recur (conj out x))))))))
+
+(defn read-one
+  "Read the first form of s (nil when there is none)."
+  ([s] (read-one s nil))
+  ([s opts]
+   (let [x (read-next (make-reader s opts))]
+     (when-not (eof? x) x))))
+
+(defn ns-options
+  "Reader options (:ns, :aliases) for code following ns-form."
+  [ns-form]
+  (if (and (seq? ns-form) (= 'ns (first ns-form)))
+    {:ns (str (second ns-form))
+     :aliases (into {}
+                (for [clause (drop 2 ns-form)
+                      :when (and (seq? clause) (contains? #{:require :require-macros} (first clause)))
+                      spec (rest clause)
+                      :when (and (vector? spec) (symbol? (first spec)))
+                      :let [opts (apply hash-map (rest spec))]
+                      :when (:as opts)]
+                  [(str (:as opts)) (str (first spec))]))}
+    {}))
+
+(defn read-source
+  "Read all forms of a source file, resolving ::keywords against its ns form."
+  ([s] (read-source s nil))
+  ([s opts]
+   (let [head (try (read-one s opts) (catch Object _ nil))]
+     (read-all s (merge opts (ns-options head))))))

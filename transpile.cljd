@@ -1,0 +1,2504 @@
+(ns cljd2dart.transpile
+  "A small ClojureDart -> Dart source transpiler.
+
+  This is intentionally a source-to-source translator for a useful subset of
+  ClojureDart, not a replacement for the real ClojureDart compiler. It is
+  itself written in ClojureDart and is compiled with ClojureDart.
+
+  Supported highlights:
+    * ns with Dart library imports and :as/:refer
+    * def, defn, defn- (multi-arity and variadic functions)
+    * if, if-not, when, when-not, cond, do, let (with destructuring)
+    * fn / fn*, loop / recur (stack-safe tail recursion)
+    * arithmetic and comparison operators, and/or/not
+    * vectors, maps, sets, keywords, strings, quoted data
+    * Dart interop: (.method obj ...), (.-field obj), (Class/member ...)
+    * a practical subset of cljd.core / cljd.string functions
+    * -> and ->> threading macros
+    * doseq, throw, atom/swap!/reset!/deref
+  "
+  (:require [cljd.string :as str]
+            [cljd2dart.expander :as expander]
+            [cljd2dart.runtime-src :as rt]))
+
+(declare expr stmt top-form emit-body expand bind-pattern doseq-stmt doseq-expr quoted symbol-expr type-info)
+
+;; ---------------------------------------------------------------------------
+;; Utilities
+;; ---------------------------------------------------------------------------
+
+(def ^:private gensym-counter (atom 0))
+
+(def ^:private munge-table
+  {"-" "_"
+   "?" "_QMARK_"
+   "!" "_BANG_"
+   "*" "_STAR_"
+   "+" "_PLUS_"
+   "=" "_EQ_"
+   "<" "_LT_"
+   ">" "_GT_"
+   "/" "_SLASH_"
+   "#" "_HASH_"
+   "'" "_"})
+
+(def ^:private dart-reserved
+  #{"abstract" "as" "assert" "async" "await" "base" "break" "case" "catch"
+    "class" "const" "continue" "covariant" "default" "deferred" "do" "dynamic"
+    "else" "enum" "export" "extends" "extension" "external" "factory" "false"
+    "final" "finally" "for" "Function" "get" "hide" "if" "implements" "import"
+    "in" "interface" "is" "late" "library" "mixin" "new" "null" "on" "operator"
+    "part" "required" "rethrow" "return" "sealed" "set" "show" "static" "super"
+    "switch" "sync" "this" "throw" "true" "try" "typedef" "var" "void" "when"
+    "while" "with" "yield"})
+
+(defn- munge
+  "Turn a Clojure name into a valid (and reasonably readable) Dart identifier."
+  [x]
+  (let [s (str x)
+        n (count s)
+        out (apply str
+                   (map (fn [i]
+                          (let [ch (subs s i (inc i))]
+                            (get munge-table ch ch)))
+                        (range n)))]
+    (if (contains? dart-reserved out) (str out "_") out)))
+
+(defn- fresh [base]
+  (str (munge (str base)) "_" (swap! gensym-counter inc)))
+
+(defn- spaces [n]
+  (apply str (repeat n "  ")))
+
+(defn- join-lines [xs]
+  (str/join "\n" (remove nil? xs)))
+
+(defn- dart-string [s]
+  (let [s (-> (str s)
+              (str/replace "\\" "\\\\")
+              (str/replace "'" "\\'")
+              (str/replace "$" "\\$")
+              (str/replace "\n" "\\n")
+              (str/replace "\r" "\\r")
+              (str/replace "\t" "\\t"))]
+    (str "'" s "'")))
+
+(defn- kw-expr [form]
+  (let [n (name form)
+        ns (namespace form)]
+    (if ns
+      (str "_Kw(" (dart-string n) ", " (dart-string ns) ")")
+      (str "_Kw(" (dart-string n) ")"))))
+
+(defn- symbol-kw [sym]
+  (if (namespace sym)
+    (str "_Kw(" (dart-string (name sym)) ", " (dart-string (namespace sym)) ")")
+    (str "_Kw(" (dart-string (name sym)) ")")))
+
+(defn- symbol-sym [sym]
+  (if (namespace sym)
+    (str "_Sym(" (dart-string (name sym)) ", " (dart-string (namespace sym)) ")")
+    (str "_Sym(" (dart-string (name sym)) ")")))
+
+(defn- truthy [x]
+  (str "_rt_truthy(" x ")"))
+
+(defn- unsupported [what form]
+  (throw (Exception.
+          (str "cljd2dart: " what " is not supported yet: " (pr-str form)))))
+
+;; ---------------------------------------------------------------------------
+;; Core function mapping
+;; ---------------------------------------------------------------------------
+
+(def ^:private core-value-fns
+  {"+" "_rt_variadic(_rt_add)" "-" "_rt_variadic(_rt_sub)"
+   "*" "_rt_variadic(_rt_mul)" "/" "_rt_variadic(_rt_div)"
+   "=" "_rt_variadic(_rt_eq_all)" "not=" "_rt_variadic(_rt_not_eq_all)"
+   "<" "_rt_variadic(_rt_lt_all)" ">" "_rt_variadic(_rt_gt_all)"
+   "<=" "_rt_variadic(_rt_lte_all)" ">=" "_rt_variadic(_rt_gte_all)"
+   "inc" "_rt_inc" "dec" "_rt_dec" "mod" "_rt_mod" "rem" "_rt_rem"
+   "quot" "_rt_quot" "abs" "_rt_abs"
+   "range" "_rt_variadic(_rt_range_fn)" "reduce-kv" "_rt_reduce_kv"
+   "get-in" "_rt_get_in" "assoc-in" "_rt_assoc_in"
+   "update" "_rt_variadic(_rt_update_fn)" "update-in" "_rt_variadic(_rt_update_in_fn)"
+   "count" "_rt_count" "get" "_rt_get" "first" "_rt_first"
+   "second" "_rt_second" "last" "_rt_last" "rest" "_rt_rest"
+   "next" "_rt_next" "nth" "_rt_nth" "seq" "_rt_seq" "vec" "_rt_vec"
+   "keys" "_rt_keys" "vals" "_rt_vals" "contains?" "_rt_contains"
+   "cons" "_rt_cons" "sequential?" "_rt_sequential_q"
+   "reduced" "_rt_reduced" "reduced?" "_rt_reduced_q" "unreduced" "_rt_unreduced"
+   "hash" "_rt_hash" "disj" "_rt_variadic(_rt_disj)"
+   "find" "_rt_find" "conj" "_rt_variadic(_rt_conj)"
+   "assoc" "_rt_variadic(_rt_assoc)" "dissoc" "_rt_variadic(_rt_dissoc)"
+   "merge" "_rt_variadic(_rt_merge)" "into" "_rt_into"
+   "reverse" "_rt_reverse" "sort" "_rt_variadic(_rt_sort_fn)" "sort-by" "_rt_variadic(_rt_sort_by_fn)"
+   "distinct" "_rt_distinct"
+   "flatten" "_rt_flatten" "take" "_rt_take" "drop" "_rt_drop"
+   "take-while" "_rt_take_while" "drop-while" "_rt_drop_while"
+   "partition" "_rt_variadic(_rt_partition_fn)" "some" "_rt_some" "every?" "_rt_every"
+   "not-any?" "_rt_not_any" "not-every?" "_rt_not_every"
+   "empty" "_rt_empty" "compare" "_rt_compare"
+   "map" "_rt_variadic(_rt_map_fn)" "mapv" "_rt_variadic(_rt_mapv_fn)"
+   "map-indexed" "_rt_map_indexed" "concat" "_rt_variadic(_rt_concat)" "filter" "_rt_filter" "remove" "_rt_remove"
+   "reduce" "_rt_variadic(_rt_reduce_fn)" "apply" "_rt_variadic(_rt_apply)"
+   "partial" "_rt_partial" "comp" "_rt_variadic(_rt_comp)"
+   "juxt" "_rt_variadic(_rt_juxt)" "complement" "_rt_complement"
+   "constantly" "_rt_constantly" "identity" "_rt_identity"
+   "int?" "_rt_integer_q" "any?" "_rt_any_q" "boolean?" "_rt_boolean_q"
+   "pos-int?" "_rt_pos_int_q" "nat-int?" "_rt_nat_int_q"
+   "nil?" "_rt_nil_q" "some?" "_rt_some_q" "true?" "_rt_true_q"
+   "false?" "_rt_false_q" "number?" "_rt_number_q" "integer?" "_rt_integer_q"
+   "double?" "_rt_double_q" "string?" "_rt_string_q" "keyword?" "_rt_keyword_q"
+   "symbol?" "_rt_symbol_q" "map?" "_rt_map_q" "vector?" "_rt_vector_q"
+   "list?" "_rt_list_q" "set?" "_rt_set_q" "fn?" "_rt_fn_q" "coll?" "_rt_coll_q"
+   "empty?" "_rt_empty_coll_q" "zero?" "_rt_zero_q" "pos?" "_rt_pos_q"
+   "neg?" "_rt_neg_q" "even?" "_rt_even_q" "odd?" "_rt_odd_q"
+   "keyword" "_rt_keyword" "symbol" "_rt_symbol" "name" "_rt_name"
+   "namespace" "_rt_namespace" "atom" "_rt_atom" "deref" "_rt_deref"
+   "reset!" "_rt_reset" "swap!" "_rt_swap" "boolean" "_rt_truthy"
+   "force" "_rt_force" "realized?" "_rt_realized_q"
+   "volatile!" "_rt_volatile" "vreset!" "_rt_vreset"
+   "transient" "_rt_transient" "persistent!" "_rt_persistent_BANG_"
+   "conj!" "_rt_transient_conj" "assoc!" "_rt_transient_assoc"
+   "dissoc!" "_rt_transient_dissoc" "disj!" "_rt_transient_disj"
+   "pop!" "_rt_transient_pop"
+   "add-watch" "_rt_add_watch" "remove-watch" "_rt_remove_watch"
+   "promise" "_rt_promise" "deliver" "_rt_deliver"
+   "ref" "_rt_ref" "ref-set" "_rt_ref_set" "ensure" "_rt_deref"
+   "agent" "_rt_agent"
+   "agent-await" "_rt_await_agent"
+   "isa?" "_rt_isa_q" "parents" "_rt_parents" "ancestors" "_rt_ancestors"
+   "descendants" "_rt_descendants" "methods" "_rt_methods"
+   "get-method" "_rt_get_method" "remove-method" "_rt_remove_method"
+   "remove-all-methods" "_rt_remove_all_methods" "prefer-method" "_rt_prefer_method"
+   "str" "_rt_variadic(_rt_str)" "pr-str" "_rt_variadic(_rt_pr_str_many)"
+   "print" "_rt_variadic(_rt_print)" "println" "_rt_variadic(_rt_println)"
+   "pr" "_rt_variadic(_rt_pr)" "prn" "_rt_variadic(_rt_prn)"
+   "min" "_rt_variadic(_rt_min)" "max" "_rt_variadic(_rt_max)"
+   "list" "_rt_variadic(_rt_list)" "vector" "_rt_variadic(_rt_vector)"
+   "hash-map" "_rt_variadic(_rt_hash_map)" "set" "_rt_set"
+   "rand" "_rt_rand"
+   "butlast" "_rt_butlast" "interleave" "_rt_variadic(_rt_interleave)" "keep" "_rt_keep"
+   "list*" "_rt_variadic(_rt_list_star)" "mapcat" "_rt_variadic(_rt_mapcat_fn)"
+   "meta" "_rt_meta" "with-meta" "_rt_with_meta" "vary-meta" "_rt_variadic(_rt_vary_meta)"
+   "nnext" "_rt_nnext" "ffirst" "_rt_ffirst" "nfirst" "_rt_nfirst" "fnext" "_rt_fnext"
+   "nthnext" "_rt_nthnext" "nthrest" "_rt_nthrest" "peek" "_rt_peek" "pop" "_rt_pop"
+   "re-pattern" "_rt_re_pattern" "re-matches" "_rt_re_matches" "re-find" "_rt_re_find"
+   "repeat" "_rt_variadic(_rt_repeat_fn)" "select-keys" "_rt_select_keys" "seq?" "_rt_seq_q"
+   "take-nth" "_rt_take_nth" "tree-seq" "_rt_tree_seq" "zipmap" "_rt_zipmap"
+   "gensym" "_rt_variadic(_rt_gensym_fn)" "filterv" "_rt_filterv"
+   "partition-all" "_rt_variadic(_rt_partition_all_fn)" "split-at" "_rt_split_at"
+   "split-with" "_rt_split_with" "group-by" "_rt_group_by" "frequencies" "_rt_frequencies"
+   "not-empty" "_rt_not_empty" "doall" "_rt_doall" "dorun" "_rt_dorun"
+   "hash-set" "_rt_variadic(_rt_hash_set)" "ex-info" "_rt_ex_info" "ex-data" "_rt_ex_data"
+   "ex-message" "_rt_ex_message" "subs" "_rt_subs" "not" "_rt_not" "interpose" "_rt_interpose"
+   "identical?" "_rt_identical" "satisfies?" "_rt_satisfies"
+   "partition-by" "_rt_partition_by" "keep-indexed" "_rt_keep_indexed"
+   "iterate" "_rt_iterate" "repeatedly" "_rt_variadic(_rt_repeatedly_fn)"
+   "reductions" "_rt_variadic(_rt_reductions_fn)" "dedupe" "_rt_dedupe"
+   "take-last" "_rt_take_last" "drop-last" "_rt_variadic(_rt_drop_last_fn)"
+   "rseq" "_rt_rseq" "re-seq" "_rt_re_seq" "subvec" "_rt_subvec" "run!" "_rt_run_bang"
+   "update-keys" "_rt_update_keys" "update-vals" "_rt_update_vals"
+   "sorted-map" "_rt_variadic(_rt_sorted_map)" "sorted-set" "_rt_variadic(_rt_sorted_set)"
+   "some-fn" "_rt_variadic(_rt_some_fn_fn)" "every-pred" "_rt_variadic(_rt_every_pred_fn)"
+   "fnil" "_rt_variadic(_rt_fnil_fn)" "trampoline" "_rt_variadic(_rt_trampoline_fn)"
+   "max-key" "_rt_variadic(_rt_max_key_fn)" "min-key" "_rt_variadic(_rt_min_key_fn)"
+   "reversible?" "_rt_reversible_q" "seqable?" "_rt_seqable_q"
+   "associative?" "_rt_associative_q" "counted?" "_rt_counted_q" "ifn?" "_rt_ifn_q"
+   "bit-and" "_rt_variadic(_rt_bit_and_fn)" "bit-or" "_rt_variadic(_rt_bit_or_fn)"
+   "bit-xor" "_rt_variadic(_rt_bit_xor_fn)" "long" "_rt_long"
+   "parse-long" "_rt_parse_long" "parse-double" "_rt_parse_double"
+   "rand-int" "_rt_rand_int" "shuffle" "_rt_shuffle" "random-uuid" "_rt_random_uuid"
+   "aget" "_rt_variadic(_rt_aget_fn)" "aset" "_rt_variadic(_rt_aset_fn)"
+   "into-array" "_rt_variadic(_rt_into_array_fn)"
+   "add-tap" "_rt_add_tap" "remove-tap" "_rt_remove_tap" "tap>" "_rt_tap_bang"
+   "ex-cause" "_rt_ex_cause" "namespace-munge" "_rt_namespace_munge"
+   "eval" "_rt_eval" "read-string" "_rt_read_string" "load-string" "_rt_load_string"})
+(defn- rt-call [fname args env]
+  (str fname "(" (str/join ", " (map #(expr % env) args)) ")"))
+
+(defn- rt-list-call [fname args env]
+  (str fname "(["
+       (str/join ", " (map #(expr % env) args))
+       "])"))
+
+(defn- core-call [fname args env]
+  (let [n (count args)]
+    (cond
+      (= fname "+") (rt-list-call "_rt_add" args env)
+      (= fname "-") (rt-list-call "_rt_sub" args env)
+      (= fname "*") (rt-list-call "_rt_mul" args env)
+      (= fname "/") (rt-list-call "_rt_div" args env)
+      (= fname "=") (rt-list-call "_rt_eq_all" args env)
+      (= fname "not=") (str "(!_rt_eq_all(["
+                            (str/join ", " (map #(expr % env) args))
+                            "]))")
+      (= fname "<") (rt-list-call "_rt_lt_all" args env)
+      (= fname ">") (rt-list-call "_rt_gt_all" args env)
+      (= fname "<=") (rt-list-call "_rt_lte_all" args env)
+      (= fname ">=") (rt-list-call "_rt_gte_all" args env)
+      (= fname "not") (str "!" (truthy (expr (first args) env)))
+      (= fname "identical?") (str "identical(" (expr (first args) env) ", " (expr (second args) env) ")")
+      (= fname "str") (rt-list-call "_rt_str" args env)
+      (= fname "pr-str") (rt-list-call "_rt_pr_str_many" args env)
+      (= fname "print") (rt-list-call "_rt_print" args env)
+      (= fname "println") (rt-list-call "_rt_println" args env)
+      (= fname "pr") (rt-list-call "_rt_pr" args env)
+      (= fname "prn") (rt-list-call "_rt_prn" args env)
+      (= fname "assoc") (rt-list-call "_rt_assoc" args env)
+      (= fname "dissoc") (rt-list-call "_rt_dissoc" args env)
+      (= fname "disj") (rt-list-call "_rt_disj" args env)
+      (= fname "conj") (rt-list-call "_rt_conj" args env)
+      (= fname "merge") (rt-list-call "_rt_merge" args env)
+      (= fname "min") (rt-list-call "_rt_min" args env)
+      (= fname "max") (rt-list-call "_rt_max" args env)
+      (= fname "list") (rt-list-call "_rt_list" args env)
+      (= fname "vector") (rt-list-call "_rt_vector" args env)
+      (= fname "hash-map") (rt-list-call "_rt_hash_map" args env)
+      (= fname "set")
+      (if (= n 0) "_rt_set(null)" (str "_rt_set(" (expr (first args) env) ")"))
+      (= fname "apply") (rt-list-call "_rt_apply" args env)
+      (= fname "concat") (rt-list-call "_rt_concat" args env)
+      (= fname "partial")
+      (str "_rt_partial(" (expr (first args) env) ", ["
+           (str/join ", " (map #(expr % env) (rest args)))
+           "])")
+      (= fname "comp") (rt-list-call "_rt_comp" args env)
+      (= fname "juxt") (rt-list-call "_rt_juxt" args env)
+      (= fname "complement") (rt-call "_rt_complement" args env)
+      (= fname "constantly") (rt-call "_rt_constantly" args env)
+      (= fname "atom") (rt-call "_Atom" args env)
+      (= fname "reset!") (rt-call "_rt_reset" args env)
+      (= fname "deref") (str (if (get env :async) "(await _rt_deref_async(" "_rt_deref(")
+                                  (expr (first args) env)
+                                  (if (get env :async) "))" ")"))
+      (= fname "swap!")
+      (str "_rt_swap(" (expr (first args) env) ", "
+           (expr (second args) env) ", ["
+           (str/join ", " (map #(expr % env) (drop 2 args)))
+           "])")
+      (= fname "get") (rt-call "_rt_get" args env)
+      (= fname "get-in") (rt-call "_rt_get_in" args env)
+      (= fname "nth") (rt-call "_rt_nth" args env)
+      (= fname "subs") (rt-call "_rt_subs" args env)
+      (= fname "assoc-in") (rt-call "_rt_assoc_in" args env)
+      (= fname "update")
+      (str "_rt_update(" (expr (first args) env) ", "
+           (expr (second args) env) ", "
+           (expr (nth args 2) env) ", ["
+           (str/join ", " (map #(expr % env) (drop 3 args)))
+           "])")
+      (= fname "update-in")
+      (str "_rt_update_in(" (expr (first args) env) ", "
+           (expr (second args) env) ", "
+           (expr (nth args 2) env) ", ["
+           (str/join ", " (map #(expr % env) (drop 3 args)))
+           "])")
+      (= fname "range") (rt-list-call "_rt_range_fn" args env)
+      (= fname "map")
+      (if (= n 2)
+        (str "_rt_map(" (expr (first args) env) ", " (expr (second args) env) ")")
+        (str "_rt_map_multi(" (expr (first args) env) ", ["
+             (str/join ", " (map #(expr % env) (rest args)))
+             "])"))
+      (= fname "mapv")
+      (str "_rt_vec(" (core-call "map" args env) ")")
+      (= fname "map-indexed")
+      (str "_rt_map_indexed(" (expr (first args) env) ", "
+           (expr (second args) env) ")")
+      (= fname "reduce")
+      (if (= n 2)
+        (str "_rt_reduce2(" (expr (first args) env) ", " (expr (second args) env) ")")
+        (str "_rt_reduce3(" (expr (first args) env) ", "
+             (expr (second args) env) ", " (expr (nth args 2) env) ")"))
+      (= fname "reduce-kv")
+      (str "_rt_reduce_kv(" (expr (first args) env) ", "
+           (expr (second args) env) ", " (expr (nth args 2) env) ")")
+      (= fname "partition") (rt-list-call "_rt_partition_fn" args env)
+      (= fname "sort-by")
+      (if (= n 2)
+        (rt-call "_rt_sort_by" args env)
+        (rt-call "_rt_sort_by" [(first args) (nth args 2) (second args)] env))
+      (= fname "sort")
+      (if (= n 2)
+        (str "_rt_sort_compare(" (expr (first args) env) ", " (expr (second args) env) ")")
+        (str "_rt_sort(" (expr (first args) env) ")"))
+      (= fname "str/join")
+      (if (= n 2)
+        (str "_rt_join(" (expr (first args) env) ", " (expr (second args) env) ")")
+        (str "_rt_join('', " (expr (first args) env) ")"))
+      (= fname "str/split")
+      (str "_rt_split(" (expr (first args) env) ", " (expr (second args) env) ")")
+      (= fname "str/upper-case") (rt-call "_rt_upper" args env)
+      (= fname "str/lower-case") (rt-call "_rt_lower" args env)
+      (= fname "str/trim") (rt-call "_rt_trim" args env)
+      (= fname "str/triml") (rt-call "_rt_triml" args env)
+      (= fname "str/trimr") (rt-call "_rt_trimr" args env)
+      (= fname "str/capitalize") (rt-call "_rt_capitalize" args env)
+      (= fname "str/blank?") (rt-call "_rt_blank_q" args env)
+      (= fname "str/starts-with?") (rt-call "_rt_starts_with" args env)
+      (= fname "str/ends-with?") (rt-call "_rt_ends_with" args env)
+      (= fname "str/includes?") (rt-call "_rt_includes" args env)
+      (= fname "str/replace") (rt-call "_rt_replace" args env)
+      (= fname "str/replace-first") (rt-call "_rt_replace_first" args env)
+      (= fname "str/index-of") (rt-call "_rt_index_of" args env)
+      (= fname "str/last-index-of") (rt-call "_rt_last_index_of" args env)
+      (= fname "str/split-lines") (rt-call "_rt_split_lines" args env)
+      (= fname "vswap!")
+      (str "_rt_vswap(" (expr (first args) env) ", "
+           (expr (second args) env) ", ["
+           (str/join ", " (map #(expr % env) (drop 2 args)))
+           "])")
+      (contains? #{"alter" "commute" "send" "send-off"} fname)
+      (str (if (contains? #{"send" "send-off"} fname) "_rt_send(" "_rt_alter(")
+           (expr (first args) env) ", "
+           (expr (second args) env) ", ["
+           (str/join ", " (map #(expr % env) (drop 2 args)))
+           "])")
+      (contains? #{"derive" "underive"} fname)
+      (let [fn-name (if (= fname "derive") "_rt_derive_tag" "_rt_underive_tag")]
+        (if (= 3 n)
+          (str fn-name "(" (expr (second args) env) ", "
+               (expr (nth args 2) env) ", " (expr (first args) env) ")")
+          (str fn-name "(" (expr (first args) env) ", "
+               (expr (second args) env) ")")))
+      (contains? core-value-fns fname)
+      (let [v (get core-value-fns fname)]
+        (if (str/starts-with? v "_rt_variadic(")
+          (rt-list-call (subs v 13 (dec (count v))) args env)
+          (rt-call v args env)))
+      :else nil)))
+
+(defn- spec-call [ns nm args env]
+  (let [options (fn [xs] (expr (apply hash-map xs) env))]
+    (cond
+      (= nm "def") (str "_spec_def(" (quoted (first args) env) ", " (expr (second args) env) ")")
+      (= nm "and") (rt-list-call "_spec_and" args env)
+      (= nm "or") (rt-list-call "_spec_or" args env)
+      (= nm "tuple") (rt-list-call "_spec_tuple" args env)
+      (= nm "keys") (str "_spec_keys(" (options args) ")")
+      (contains? #{"coll-of" "every"} nm)
+      (str "_spec_coll(" (expr (first args) env) ", " (options (rest args)) ")")
+      (= nm "cat") (rt-list-call "_spec_cat" args env)
+      (= nm "*") (str "_spec_repeat(" (expr (first args) env) ", 0, null)")
+      (= nm "+") (str "_spec_repeat(" (expr (first args) env) ", 1, null)")
+      (= nm "?") (str "_spec_repeat(" (expr (first args) env) ", 0, 1)")
+      (= nm "fdef")
+      (let [target (first args) opts (apply hash-map (rest args))
+            full (if (namespace target) (str target) (str (:current-ns env) "/" target))]
+        (str "_spec_fdef(" (dart-string full) ", " (symbol-expr target env) ", "
+             (expr (:args opts) env) ", " (expr (:ret opts) env) ", " (expr (:fn opts) env) ")"))
+      (contains? #{"spec" "gen"} nm) (rt-call "_spec_resolve" args env)
+      (= nm "valid?") (rt-call "_spec_valid" args env)
+      (= nm "conform") (rt-call "_spec_conform" args env)
+      (= nm "unform") (rt-call "_spec_unform" args env)
+      (= nm "nilable") (rt-call "_spec_nilable" args env)
+      (= nm "int-in") (rt-call "_spec_int_in" args env)
+      (= nm "get-spec") (rt-call "_spec_get" args env)
+      (= nm "explain-data") (rt-call "_spec_explain_data" args env)
+      (= nm "explain-str") (rt-call "_spec_explain_str" args env)
+      (= nm "explain") (rt-call "_spec_explain" args env)
+      (= nm "exercise") (rt-call "_spec_exercise" args env)
+      (= nm "generate") (rt-call "_spec_generate" args env)
+      (= nm "instrument") (rt-call "_spec_instrument" args env)
+      (= nm "unstrument") (rt-call "_spec_unstrument" args env)
+      (= nm "check") (rt-call "_spec_check" args env)
+      :else (unsupported (str ns "/" nm) args))))
+
+(defn- spec-namespace? [ns]
+  (contains? #{"clojure.spec.alpha" "cljs.spec.alpha" "cljd.spec" "cljd2dart.spec"
+               "clojure.spec.gen.alpha" "clojure.spec.test.alpha"} ns))
+
+;; ---------------------------------------------------------------------------
+;; Symbols and namespaces
+;; ---------------------------------------------------------------------------
+
+(defn- dart-type-ns?
+  "True for a namespace part naming a Dart type, as in String/fromCharCode or
+  double/tryParse."
+  [ns]
+  (or (some? (re-matches #"[A-Z].*" ns)) (contains? #{"int" "double" "num" "bool"} ns)))
+
+(def ^:private string-value-fns
+  {"join" "_rt_variadic(_rt_join_fn)" "split" "_rt_split" "replace" "_rt_replace"
+   "replace-first" "_rt_replace_first" "lower-case" "_rt_lower" "upper-case" "_rt_upper"
+   "trim" "_rt_trim" "triml" "_rt_triml" "trimr" "_rt_trimr" "blank?" "_rt_blank_q"
+   "starts-with?" "_rt_starts_with" "ends-with?" "_rt_ends_with" "includes?" "_rt_includes"
+   "capitalize" "_rt_capitalize" "index-of" "_rt_index_of" "last-index-of" "_rt_last_index_of"
+   "split-lines" "_rt_split_lines"})
+
+(def ^:private module-registry (atom {}))
+(def ^:private dynamic-var-registry (atom #{}))
+(def ^:private import-prefix (atom ""))
+
+(defn- module-member [module nm]
+  (let [record (get @module-registry module)]
+    (when record
+      (when (contains? (:private record) nm)
+        (throw (Exception. (str "Private definition " module "/" nm))))
+      (get (:names record) nm))))
+
+(defn- resolve-local [sym env]
+  (get env (str sym)))
+
+(defn- resolve-refer [sym env]
+  (get (get env :refers) (str sym)))
+
+(defn- dynamic-var-key
+  "Fully qualified name of sym when it names a `^:dynamic` var, else nil."
+  [sym env]
+  (let [s (str sym)
+        ns (namespace sym)
+        cur (get env :current-ns)
+        candidates (if ns
+                     [(str ns "/" (name sym))]
+                     (remove nil? [(str cur "/" s)
+                                   (when-let [m (get (get env :refers) s)] (str m "/" s))]))]
+    (first (filter #(contains? @dynamic-var-registry %) candidates))))
+
+(defn- symbol-expr [sym env]
+  (let [s (str sym)
+        local (resolve-local sym env)
+        refer (resolve-refer sym env)
+        ;; Globals are merged into env so that module-prefixed names resolve;
+        ;; a dynamic var still has to go through its binding-aware getter, unless
+        ;; a local of the same name shadows it.
+        global-name (get (get env :global-names {}) s)
+        shadow? (and local (not= local global-name))
+        dyn (when-not shadow? (dynamic-var-key sym env))]
+    (cond
+      dyn (str "_rt_binding_get(" (dart-string dyn) ", " (or local refer (munge s)) ")")
+      local local
+      refer refer
+      (and (str/includes? s "/") (not= s "/"))
+      (let [ns (namespace sym)
+            nm (name sym)]
+        (cond
+          (spec-namespace? ns) (get {"valid?" "_spec_valid" "conform" "_spec_conform" "get-spec" "_spec_get"} nm nm)
+          (= ns "cljd.core") (get core-value-fns nm nm)
+          (= ns "clojure.core") (get core-value-fns nm nm)
+          (= ns "cljd.flutter") (str "_flutter." (str/replace nm "/" "."))
+          (or (= ns "cljd.string") (= (get (get env :imports) ns) "cljd.string"))
+          (or (get string-value-fns nm) (unsupported (str "cljd.string/" nm) sym))
+          (= ns (get env :current-ns))
+          (if (contains? @dynamic-var-registry nm)
+            (str "_rt_binding_get(" (dart-string (str ns "/" nm)) ", " (munge nm) ")")
+            (get env nm (munge nm)))
+          (contains? @module-registry ns) (or (module-member ns nm) (unsupported "unresolved module member" sym))
+          (dart-type-ns? ns) (str (munge ns) "." nm)
+          (contains? (get env :imports) ns)
+          (let [target (get (:imports env) ns)]
+            (if (and (string? target) (str/starts-with? target "module:"))
+              (or (module-member (subs target 7) nm) (unsupported "unresolved module member" sym))
+              (str (if (string? target) target ns) "." (str/replace nm "/" "."))))
+          :else (unsupported (str "namespace " ns) sym)))
+      (contains? (get env :globals #{}) s)
+      (if (contains? @dynamic-var-registry s)
+        (str "_rt_binding_get(" (dart-string (str (get env :current-ns) "/" s)) ", "
+             (munge s) ")")
+        (munge s))
+      :else (get core-value-fns s (munge s)))))
+
+(defn- type-hint
+  "Dart type named by a ^tag hint. Generic hints such as List<int> are emitted
+  verbatim, because the reader keeps them as a single symbol."
+  [tag env]
+  (let [s (str tag)]
+    (if (or (str/includes? s "<") (str/includes? s ">") (str/includes? s "?"))
+      s
+      (symbol-expr tag env))))
+
+(defn- tag-cast
+  "Coerce value to a ^tag hint. Reified collections need `.cast<T>()`, because
+  a `_Vector` is a `List<dynamic>` and is not a `List<int>`."
+  [tag value env]
+  (let [t (str tag)
+        coll (re-matches #"(List|Set|Iterable|Map)<(.+)>" t)]
+    (cond
+      coll (str "(" value ").cast<" (nth coll 2) ">()")
+      :else (str "(" value " as " (type-hint tag env) ")"))))
+
+;; ---------------------------------------------------------------------------
+;; Quoting
+;; ---------------------------------------------------------------------------
+
+(defn- quoted [form env]
+  (cond
+    (symbol? form) (symbol-sym form)
+    (keyword? form) (kw-expr form)
+    (nil? form) "null"
+    (true? form) "true"
+    (false? form) "false"
+    (number? form) (str form)
+    (string? form) (dart-string form)
+    (vector? form) (str "_Vector([" (str/join ", " (map #(quoted % env) form)) "])")
+    (set? form) (str "_rt_set(["
+                     (str/join ", " (map #(quoted % env) form))
+                     "])")
+    (map? form) (str "_rt_hash_map(["
+                      (str/join ", " (mapcat (fn [e] [(quoted (nth e 0) env) (quoted (nth e 1) env)]) (seq form)))
+                      "])")
+    (seq? form) (str "_rt_list(["
+                        (str/join ", " (map #(quoted % env) form))
+                        "])")
+    :else (str form)))
+
+;; ---------------------------------------------------------------------------
+;; Threading macros
+;; ---------------------------------------------------------------------------
+
+(defn- thread-first [x forms]
+  (reduce (fn [acc f]
+            (if (seq? f)
+              (apply list (first f) acc (rest f))
+              (list f acc)))
+          x forms))
+
+(defn- thread-last [x forms]
+  (reduce (fn [acc f]
+            (if (seq? f)
+              (apply list (concat f (list acc)))
+              (list f acc)))
+          x forms))
+
+(defn- copy-position [from to]
+  (if (and (seq? to) (:line (meta from)) (not (:line (meta to))))
+    (with-meta to (merge (meta to) (select-keys (meta from) [:line :column :file])))
+    to))
+
+(defn- expand [form]
+  (if (and (seq? form) (symbol? (first form)))
+    (let [h (str (first form))]
+      (cond
+        (= h "->") (expand (thread-first (second form) (drop 2 form)))
+        (= h "->>") (expand (thread-last (second form) (drop 2 form)))
+        (= h "when") (list 'if (second form)
+                          (apply list 'do (drop 2 form)))
+        (= h "when-not") (list 'if (list 'not (second form))
+                              (cons 'do (drop 2 form)))
+        (= h "if-not") (list 'if (list 'not (second form))
+                            (nth form 2)
+                            (when (> (count form) 3) (nth form 3)))
+        ;; Binding and threading macros, shared with the macro interpreter.
+        (contains? #{"if-let" "when-let" "if-some" "when-some" "when-first" "cond->" "cond->>"
+                     "some->" "some->>" "as->" "dotimes" "condp"} h)
+        (expand (copy-position form (expander/core-macro h form)))
+        (= h "doto")
+        (let [g (symbol (fresh "doto"))
+              steps (map (fn [step]
+                           (if (seq? step)
+                             (apply list (first step) g (rest step))
+                             (list step g)))
+                         (drop 2 form))]
+          (expand (list* 'let [g (second form)] (concat steps (list g)))))
+        (= h "with-open")
+        (let [pairs (partition 2 (second form))
+              inner (reduce (fn [body pair]
+                              (list 'let [(nth pair 0) (nth pair 1)]
+                                    (list 'try body
+                                          (list 'finally (list '.close (nth pair 0))))))
+                            (cons 'do (drop 2 form))
+                            (reverse pairs))]
+          (expand inner))
+        (= h "locking")
+        (let [g (symbol (fresh "lock"))]
+          (expand (list* 'let [g (second form)] (drop 2 form))))
+        :else form))
+    form))
+
+;; ---------------------------------------------------------------------------
+;; Binding forms (let, fn params, loop)
+;; ---------------------------------------------------------------------------
+
+(defn- decl-line [name value]
+  (str "final " name " = " value ";"))
+
+(defn- bind-symbol [sym value env lines]
+  (let [n (fresh (str sym))
+        tag (:tag (meta sym))
+        value (if tag (tag-cast tag value env) value)]
+    [(assoc env (str sym) n) (conj lines (decl-line n value))]))
+
+(defn- default-for [defaults sym tmp key-expr env]
+  (if (contains? defaults sym)
+    (str "_rt_get(" tmp ", " key-expr ", " (expr (get defaults sym) env) ")")
+    (str "_rt_get(" tmp ", " key-expr ")")))
+
+(defn- bind-vector [binding tmp env lines]
+  (loop [bs (vec binding) i 0 env env lines lines]
+    (cond
+      (empty? bs) [env lines]
+      (= (str (first bs)) "&")
+      (let [r (second bs)
+            value (str "_rt_drop(" i ", " tmp ")")
+            [env2 lines2] (bind-pattern r value env lines)]
+        (recur (vec (drop 2 bs)) i env2 lines2))
+      (= (str (first bs)) ":as")
+      (let [s (second bs)
+            [env2 lines2] (bind-pattern s tmp env lines)]
+        (recur (vec (drop 2 bs)) i env2 lines2))
+      :else
+      (let [b (first bs)
+            [env2 lines2] (bind-pattern b (str "_rt_nth(" tmp ", " i ", null)") env lines)]
+        (recur (vec (rest bs)) (inc i) env2 lines2)))))
+
+(defn- bind-keys [ks kind tmp defaults env lines]
+  (reduce (fn [state sym]
+            (let [[env lines] state
+                  local-name (symbol (name sym))
+                  key-expr (cond
+                             (= kind :keys) (if (namespace sym)
+                                              (str "_Kw(" (dart-string (name sym)) ", "
+                                                   (dart-string (namespace sym)) ")")
+                                              (str "_Kw(" (dart-string (name sym)) ")"))
+                             (= kind :strs) (dart-string (name sym))
+                             :else (if (namespace sym)
+                                     (str "_Sym(" (dart-string (name sym)) ", "
+                                          (dart-string (namespace sym)) ")")
+                                     (str "_Sym(" (dart-string (name sym)) ")")))
+                  value (default-for defaults sym tmp key-expr env)]
+              (bind-pattern local-name value env lines)))
+          [env lines] ks))
+
+(defn- bind-map [binding tmp env lines]
+  (let [defaults (or (get binding :or) {})
+        as (get binding :as)
+        [env0 lines0] (if as (bind-pattern as tmp env lines) [env lines])]
+    (loop [entries (seq binding) env env0 lines lines0]
+      (if (empty? entries)
+        [env lines]
+        (let [e (first entries)
+              k (nth e 0)
+              v (nth e 1)]
+          (cond
+            (= k :as) (recur (rest entries) env lines)
+            (= k :or) (recur (rest entries) env lines)
+            (= k :keys)
+            (let [[env2 lines2] (bind-keys v :keys tmp defaults env lines)]
+              (recur (rest entries) env2 lines2))
+            (= k :strs)
+            (let [[env2 lines2] (bind-keys v :strs tmp defaults env lines)]
+              (recur (rest entries) env2 lines2))
+            (= k :syms)
+            (let [[env2 lines2] (bind-keys v :syms tmp defaults env lines)]
+              (recur (rest entries) env2 lines2))
+            :else
+            (let [key-expr (expr v env)
+                  value (str "_rt_get(" tmp ", " key-expr ")")
+                  [env2 lines2] (bind-pattern k value env lines)]
+              (recur (rest entries) env2 lines2))))))))
+
+(defn- bind-pattern [binding value env lines]
+  (if (and (or (vector? binding) (map? binding))
+           (not (re-matches #"[A-Za-z_$][A-Za-z0-9_$]*" value)))
+    ;; Evaluate the value once: each destructured element refers to it.
+    (let [tmp (fresh "destructure")]
+      (bind-pattern binding tmp env (conj lines (str "final " tmp " = " value ";"))))
+    (cond
+      (symbol? binding) (bind-symbol binding value env lines)
+      (vector? binding) (bind-vector binding (str "(" value ")") env lines)
+      (map? binding) (bind-map binding (str "(" value ")") env lines)
+      :else (unsupported "binding form" binding))))
+
+(defn- bind-all [bindings env]
+  (loop [pairs (vec (partition 2 bindings)) env env lines []]
+    (if (empty? pairs)
+      [env lines]
+      (let [pair (first pairs)
+            b (nth pair 0)
+            v (nth pair 1)
+            value (expr v env)
+            [env2 lines2] (bind-pattern b value env lines)]
+        (recur (vec (rest pairs)) env2 lines2)))))
+
+(defn- bind-params [params env]
+  (loop [ps (vec params) env env sig [] pre []]
+    (cond
+      (empty? ps) [env sig pre]
+      (= (str (first ps)) "&") (unsupported "variadic fn" params)
+      (symbol? (first ps))
+      (let [p (first ps)
+            n (fresh (str p))]
+        (recur (vec (rest ps))
+               (assoc env (str p) n)
+               (conj sig (str (if-let [tag (:tag (meta p))] (type-hint tag env) "dynamic") " " n))
+               pre))
+      :else
+      (let [p (first ps)
+            tmp (fresh "p")
+            [env2 pre2] (bind-pattern p tmp env pre)]
+        (recur (vec (rest ps))
+               env2
+               (conj sig (str "dynamic " tmp))
+               pre2)))))
+
+;; ---------------------------------------------------------------------------
+;; Expression emitter
+;; ---------------------------------------------------------------------------
+
+(defn- iife-open
+  "Start of an immediately invoked closure. In an async function the closure
+  is async too, and awaited, so `await` works inside it."
+  [env]
+  (if (:async env) "(await (() async {\n" "(() {\n"))
+
+(defn- iife-close [env ind]
+  (str (spaces ind) (if (:async env) "})())" "})()")))
+
+(defn- contains-await?
+  "True when forms use await outside any nested fn."
+  [forms]
+  (some (fn walk [x]
+          (cond
+            (seq? x) (let [h (when (symbol? (first x)) (str (first x)))]
+                       (cond
+                         (= h "await") true
+                         (contains? #{"fn" "fn*" "quote"} h) false
+                         :else (some walk x)))
+            (vector? x) (some walk x)
+            (map? x) (some walk (concat (keys x) (vals x)))
+            :else false))
+        forms))
+
+(defn- emit-lines [lines ind]
+  (join-lines (map #(str (spaces ind) %) lines)))
+
+(defn- let-expr [bindings body env ind]
+  (let [[env2 lines] (bind-all bindings env)]
+    (str (iife-open env)
+         (when (seq lines) (str (emit-lines lines (inc ind)) "\n"))
+         (emit-body body env2 (inc ind)) "\n"
+         (iife-close env ind))))
+
+(defn- do-expr [body env ind]
+  (str (iife-open env)
+       (emit-body body env (inc ind)) "\n"
+       (iife-close env ind)))
+
+(defn- cond-result [clauses env ind]
+  (let [pairs (vec (partition 2 clauses))]
+    (if (empty? pairs)
+      "null"
+      (let [pair (first pairs)
+            test (nth pair 0)
+            body (nth pair 1)
+            rest-clauses (vec (apply concat (vec (rest pairs))))]
+        (if (or (= (str test) ":else") (true? test))
+          (expr body env)
+          (str "(" (truthy (expr test env)) " ? "
+               (expr body env) " : "
+               (cond-result rest-clauses env ind)
+               ")"))))))
+
+(defn- short-circuit
+  "and/or: evaluate operands in order, returning early at the first falsy
+  (and) or truthy (or) value."
+  [args env ind and?]
+  (let [lines (mapcat (fn [arg]
+                        (let [n (fresh (if and? "and" "or"))]
+                          [(str (spaces (inc ind)) "final " n " = " (expr arg env) ";")
+                           (str (spaces (inc ind)) "if (" (if and? "!" "") "_rt_truthy(" n ")) return " n ";")]))
+                      (butlast args))]
+    (str (iife-open env)
+         (join-lines lines) "\n"
+         (spaces (inc ind)) "return " (expr (last args) env) ";\n"
+         (iife-close env ind))))
+
+(defn- and-expr [args env ind]
+  (cond
+    (empty? args) "true"
+    (= 1 (count args)) (expr (first args) env)
+    :else (short-circuit args env ind true)))
+
+(defn- or-expr [args env ind]
+  (cond
+    (empty? args) "null"
+    (= 1 (count args)) (expr (first args) env)
+    :else (short-circuit args env ind false)))
+
+(defn- if-expr [test then else env]
+  (str "(" (truthy (expr test env)) " ? "
+       (expr then env) " : "
+       (if (nil? else) "null" (expr else env))
+       ")"))
+
+(defn- fn-expr [form env ind]
+  (let [parts (rest form)
+        named (symbol? (first parts))
+        fname (when named (first parts))
+        tail (if named (rest parts) parts)
+        arities (if (vector? (first tail)) (list tail) tail)
+        f (fresh "fn")
+        argv (fresh "args")
+        env (cond-> env named (assoc (str fname) f))
+        async? (boolean (contains-await? (mapcat rest arities)))
+        signatures (map first arities)
+        _ (when-not (every? vector? signatures)
+            (unsupported "function signature must be a parameter vector" form))
+        fixed-counts (map count (remove #(some (fn [p] (= '& p)) %) signatures))
+        _ (when (not= (count fixed-counts) (count (set fixed-counts)))
+            (unsupported "duplicate function arity" form))
+        variadic-count (count (filter #(some (fn [p] (= '& p)) %) signatures))
+        _ (when (> variadic-count 1) (unsupported "multiple variadic arities" form))
+        arities (sort-by (fn [arity] (if (some #(= '& %) (first arity)) 1 0)) arities)
+        branches
+        (map (fn [arity]
+               (let [params (first arity)
+                     body (rest arity)
+                     body (if (and (next body) (map? (first body))) (rest body) body)
+                     fixed (vec (take-while #(not= '& %) params))
+                     variadic? (< (count fixed) (count params))
+                     rest-param (when variadic? (nth params (inc (count fixed))))
+                     _ (when (and variadic? (not= (+ (count fixed) 2) (count params)))
+                         (unsupported "invalid variadic parameters" params))
+                     bindings (vec (mapcat (fn [i] [(nth fixed i) (symbol (str argv "[" i "]"))])
+                                           (range (count fixed))))
+                     [env2 lines] (bind-all bindings (assoc env :async async?))
+                     [env3 lines] (if variadic?
+                                    (bind-pattern rest-param (str "_rt_rest_args(" argv ", " (count fixed) ")") env2 lines)
+                                    [env2 lines])]
+                 (str (spaces (inc ind)) "if (_rt_arity_matches(" argv ", "
+                      (count fixed) ", " (if variadic? "true" "false") ")) {\n"
+                      (emit-lines lines (+ ind 2)) "\n"
+                      ;; recur to an async fn would return a Future; use loop there.
+                      (emit-body body (assoc env3 :loop (when-not async? f)
+                                             :recur-rest (when variadic? (count fixed))) (+ ind 2)) "\n"
+                      (spaces (inc ind)) "}"))) arities)]
+    (str (iife-open env) (spaces (inc ind)) "late dynamic " f ";\n"
+         (spaces (inc ind)) f " = _rt_variadic((List<dynamic> " argv ")" (if async? " async" "") " {\n"
+         (join-lines branches) "\n"
+         (spaces (inc ind)) "throw ArgumentError('No matching function arity');\n"
+         (spaces (inc ind)) "});\n"
+         (spaces (inc ind)) "return "
+         (if (and (= 1 (count arities)) (zero? variadic-count))
+           (let [params (mapv (fn [_] (fresh "arg")) (first (first arities)))]
+             (str "((" (str/join ", " (map #(str "dynamic " %) params))
+                  ") => _rt_invoke(" f ", [" (str/join ", " params) "]))"))
+           f)
+         ";\n" (iife-close env ind))))
+
+(defn- letfn-expr [bindings body env ind]
+  (let [specs (vec bindings)
+        names (mapv #(str (first %)) specs)
+        vars (mapv #(symbol (fresh %)) names)
+        env2 (reduce (fn [e i] (assoc e (nth names i) (str (nth vars i))))
+                     env (range (count names)))]
+    (str (iife-open env)
+         (join-lines (map #(str (spaces (inc ind)) "late dynamic " % ";") vars))
+         "\n"
+         (join-lines
+          (map (fn [spec var]
+                 (str (spaces (inc ind)) var " = "
+                      (fn-expr (list* 'fn (symbol (str (first spec))) (rest spec)) env2 ind) ";"))
+               specs vars))
+         "\n"
+         (emit-body body env2 (inc ind)) "\n"
+         (iife-close env ind))))
+
+(defn- loop-expr [bindings body env ind]  (when (odd? (count bindings)) (unsupported "odd loop bindings" bindings))
+  (let [patterns (vec (take-nth 2 bindings))
+        [init-env init-lines] (bind-all bindings env)
+        f (fresh "loop")
+        [env2 sig pre] (bind-params patterns env)
+        ;; Preserve each initializer's value, including destructured values.
+        temps (map (fn [pattern]
+                     (if (symbol? pattern)
+                       (resolve-local pattern init-env)
+                       nil)) patterns)]
+    (if (every? symbol? patterns)
+      (str (iife-open env) (emit-lines init-lines (inc ind)) "\n"
+           (spaces (inc ind)) "dynamic " f "(" (str/join ", " sig) ")" (if (:async env) " async" "") " {\n"
+           (emit-body body (assoc env2 :loop f :recur-rest nil) (+ ind 2)) "\n"
+           (spaces (inc ind)) "}\n"
+           (spaces (inc ind)) (if (:async env) "return await _rt_invoke_async(" "return _rt_invoke(")
+           f ", [" (str/join ", " temps) "]);\n"
+           (iife-close env ind))
+      ;; A let initializes sequentially; the inner function destructures again
+      ;; on every iteration, including values supplied by recur.
+      (let [raw (mapv (fn [_] (symbol (fresh "binding"))) patterns)
+            initialization (vec (mapcat (fn [i]
+                                         [(nth raw i) (nth bindings (inc (* i 2)))
+                                          (nth patterns i) (nth raw i)])
+                                       (range (count patterns))))]
+        (expr (list 'let initialization
+                    (list* (list* 'fn (symbol f) patterns body) raw)) env)))))
+
+(defn- case-expr [form env ind]
+  (let [target (nth form 1)
+        clauses (drop 2 form)
+        pairs (vec (partition 2 clauses))
+        has-default (odd? (count clauses))
+        default (when has-default (last clauses))
+        t (fresh "case")]
+    (str (iife-open env)
+         (emit-lines [(decl-line t (expr target env))] (inc ind)) "\n"
+         (join-lines
+          (map (fn [pair]
+                 (let [test (nth pair 0)
+                       body (nth pair 1)
+                       cond (if (seq? test)
+                              (str "_rt_in([" (str/join ", " (map #(expr % env) test)) "], " t ")")
+                              (str "_rt_eq(" t ", " (expr test env) ")"))]
+                   (str (spaces (inc ind)) "if (" cond ") return " (expr body env) ";")))
+               pairs))
+         (when has-default
+           (str "\n" (spaces (inc ind)) "return " (expr default env) ";"))
+         (when-not has-default
+           (str "\n" (spaces (inc ind))
+                "throw Exception('case: no matching clause');"))
+         "\n" (iife-close env ind))))
+
+(defn- dart-name
+  "Clojure keyword/symbol name to a Dart identifier: kebab-case becomes
+  camelCase, so :font-size and :fontSize both work at interop edges."
+  [s]
+  (if (str/includes? s "-")
+    (let [parts (str/split s "-")]
+      (str (first parts) (str/join "" (map str/capitalize (rest parts)))))
+    s))
+
+(defn- dart-arg [arg env]
+  (let [value (expr arg env)]
+    ;; Collections are wrapped too: the analyzer pass casts them to the
+    ;; parameter's reified generic type (List<Widget>, Map<String, int>, ...).
+    (if (or (symbol? arg) (seq? arg) (vector? arg) (map? arg) (set? arg))
+      (str "_rt_dart_arg(" value ")")
+      value)))
+
+(defn- dart-args [args env]
+  (loop [xs (seq args) named? false out []]
+    (if (empty? xs)
+      (str/join ", " out)
+      (let [x (first xs)
+            dot-named? (and (symbol? x) (str/starts-with? (str x) ".") (not= (str x) "."))]
+        (if (or (keyword? x) dot-named?)
+          (if (next xs)
+            (recur (drop 2 xs) true
+                   (conj out (str (dart-name (if dot-named? (subs (str x) 1) (name x))) ": "
+                                  (dart-arg (second xs) env))))
+            (unsupported "named argument without a value" args))
+          (if named?
+            (unsupported "positional argument after named argument" args)
+            (recur (rest xs) false (conj out (dart-arg x env)))))))))
+
+(defn- chain-form [args]
+  (reduce (fn [obj member]
+            (if (seq? member)
+              (list* '. obj (first member) (rest member))
+              (list '. obj member)))
+          (first args) (rest args)))
+
+(defn- interop-call [head args env]
+  (let [h (str head)]
+    (cond
+      (str/starts-with? h ".-")
+      (let [obj (first args)
+            field (subs h 2)]
+        (str (expr obj env) "." field))
+      (str/starts-with? h ".")
+      (let [obj (first args)
+            method (subs h 1)
+            more (rest args)]
+        (str (expr obj env) "." method
+             "(" (dart-args more env) ")"))
+      :else nil)))
+
+(defn- dot-call [args env]
+  (let [obj (first args)
+        member (second args)
+        method (if (seq? member) (first member) member)
+        more (if (seq? member) (rest member) (drop 2 args))
+        field? (str/starts-with? (str method) "-")]
+    (str "(" (expr obj env) ")." (if field? (subs (str method) 1) (str method))
+         (when-not field? (str "(" (dart-args more env) ")")))))
+
+(defn- constructor-name [sym]
+  (let [s (str sym)]
+    (if (str/ends-with? s ".")
+      (subs s 0 (dec (count s)))
+      s)))
+
+(defn- call-expr [head args env ind]
+  (cond
+    (keyword? head)
+    (str "_rt_get(" (expr (first args) env) ", " (kw-expr head)
+         (when (> (count args) 1) (str ", " (expr (second args) env)))
+         ")")
+
+    (or (map? head) (vector? head) (set? head))
+    (str "_rt_get(" (expr head env) ", " (expr (first args) env)
+         (when (> (count args) 1) (str ", " (expr (second args) env)))
+         ")")
+
+    (symbol? head)
+    (let [h (str head)]
+      (cond
+        (= h ".") (dot-call args env)
+        (resolve-refer head env)
+        (if (contains? (:module-refers env) h)
+          (str "_rt_invoke(" (resolve-refer head env) ", [" (str/join ", " (map #(expr % env) args)) "])")
+          (str (resolve-refer head env) "(" (dart-args args env) ")"))
+        (str/starts-with? h ".-") (interop-call head args env)
+        (str/starts-with? h ".") (interop-call head args env)
+        (and (str/includes? h "/")
+             (let [ns (namespace head)]
+               (or (= ns "cljd.flutter")
+                   (= (get (get env :imports) ns) "_flutter"))))
+        (flutter-call (name head) args env)
+        (and (str/includes? h "/") (not= h "/"))
+        (let [ns (namespace head)
+              nm (name head)]
+          (cond
+            (spec-namespace? ns) (spec-call ns nm args env)
+            (= ns "cljd.core")
+            (or (core-call nm args env)
+                (unsupported (str "cljd.core/" nm) head))
+
+            (= ns "clojure.core")
+            (or (core-call nm args env)
+                (unsupported (str "clojure.core/" nm) head))
+
+            (= ns "cljd.string")
+            (or (core-call (str "str/" nm) args env)
+                (unsupported (str "cljd.string/" nm) head))
+
+            (= ns "cljd.set")
+            (or (core-call (str "set/" nm) args env)
+                (unsupported (str "cljd.set/" nm) head))
+
+            (= ns (get env :current-ns))
+            (str "_rt_invoke(" (get env nm (munge nm)) ", ["
+                 (str/join ", " (map #(expr % env) args)) "])")
+
+            (contains? @module-registry ns)
+            (str "_rt_invoke(" (or (module-member ns nm) (unsupported "unresolved module member" head)) ", ["
+                 (str/join ", " (map #(expr % env) args)) "])")
+
+            (contains? (get env :imports) ns)
+            (let [imported (get (get env :imports) ns)]
+              (cond
+                (and (string? imported) (str/starts-with? imported "module:"))
+                (str "_rt_invoke(" (or (module-member (subs imported 7) nm) (unsupported "unresolved module member" head)) ", ["
+                     (str/join ", " (map #(expr % env) args)) "])")
+                (spec-namespace? imported) (spec-call imported nm args env)
+                (= imported "cljd.string")
+                (or (core-call (str "str/" nm) args env)
+                    (unsupported (str "cljd.string/" nm) head))
+                (= imported "cljd.set")
+                (or (core-call (str "set/" nm) args env)
+                    (unsupported (str "cljd.set/" nm) head))
+                :else
+                (let [member (str/replace (constructor-name (symbol nm)) "/" ".")
+                      callee (str (if (string? imported) imported ns) "." member)]
+                  (str callee "("
+                       (dart-args args env) ")"))))
+
+            (dart-type-ns? ns)
+            (str (munge ns) "." nm "(" (dart-args args env) ")")
+
+            :else (unsupported (str "namespace " ns) head)))
+
+        (str/ends-with? h ".")
+        (if-let [info (type-info (constructor-name head) env)]
+          (str "_rt_record_new(" (dart-string (:name info)) ", ["
+               (str/join ", " (map #(expr % env) args)) "])")
+          (str (munge (constructor-name head))
+               "(" (dart-args args env) ")"))
+
+        (re-matches #"[A-Z].*" h)
+        (str (munge h)
+             "(" (dart-args args env) ")")
+
+        :else
+        (or (when-not (contains? (get env :globals #{}) h)
+              (core-call h args env))
+            (str "_rt_invoke(" (symbol-expr head env) ", ["
+                 (str/join ", " (map #(expr % env) args)) "])"))))
+
+    :else
+    (str "_rt_invoke(" (expr head env) ", ["
+         (str/join ", " (map #(expr % env) args)) "])")))
+
+;; ---------------------------------------------------------------------------
+;; Protocols, records, deftype, and reify
+;; ---------------------------------------------------------------------------
+
+(defn- protocol-method-forms [form]
+  (let [tail (drop 2 form)
+        tail (if (and (next tail) (string? (first tail))) (rest tail) tail)
+        tail (if (and (next tail) (map? (first tail))) (rest tail) tail)]
+    (filter seq? tail)))
+
+(defn- protocol-method-names [form]
+  (map (fn [m] (str (first m))) (protocol-method-forms form)))
+
+(defn- declared-names
+  "Names a top-level form introduces: a var, and for protocols and records also
+  their generated method and constructor vars."
+  [form]
+  (let [h (when (and (seq? form) (symbol? (first form))) (str (first form)))]
+    (cond
+      (contains? #{"def" "defonce" "defn" "defn-" "defmulti"} h) [(str (second form))]
+      (= h "defprotocol") (cons (str (second form)) (protocol-method-names form))
+      (= h "definterface") (cons (str (second form)) (protocol-method-names form))
+      (= h "defrecord") [(str (second form)) (str "->" (second form))
+                         (str "map->" (second form))]
+      (= h "deftype") [(str (second form)) (str "->" (second form))]
+      :else [])))
+
+(defn- type-info [sym env]
+  (get (get env :record-types) (constructor-name sym)))
+
+(defn- protocol-key [proto env]
+  (let [s (str proto)
+        n (namespace proto)]
+    (cond
+      (or (= s "Object") (= s "Any")) "Object"
+      n (let [target (get (get env :imports) n)]
+          (cond
+            (and (string? target) (str/starts-with? target "module:"))
+            (str (subs target 7) "/" (name proto))
+            (string? target) (str target "/" (name proto))
+            :else (str n "/" (name proto))))
+      :else (or (get (get env :protocols) s)
+                (when (get (get env :refers) s)
+                  (some (fn [entry]
+                          (let [m (nth entry 0)
+                                record (nth entry 1)]
+                            (when (contains? (:names record) s) (str m "/" s))))
+                        (seq @module-registry)))
+                s))))
+
+(defn- impl-key [proto method env]
+  (str (protocol-key proto env) "/" (str method)))
+
+(defn- impl-entries
+  "Pair each method implementation with the protocol symbol preceding it."
+  [tail]
+  (loop [xs (vec tail) current nil out []]
+    (if (empty? xs)
+      out
+      (let [x (first xs)]
+        (cond
+          (or (symbol? x) (nil? x)) (recur (vec (rest xs)) (or x (symbol "nil")) out)
+          (seq? x) (recur (vec (rest xs)) current
+                          (conj out [(or current 'Object) x]))
+          :else (recur (vec (rest xs)) current out))))))
+
+(defn- group-impls [entries env]
+  (reduce (fn [acc entry]
+            (let [proto (nth entry 0)
+                  impl (nth entry 1)
+                  k (impl-key proto (first impl) env)]
+              (assoc acc k (conj (get acc k []) impl))))
+          {} entries))
+
+(defn- impl-fn
+  "A multi-arity fn for one protocol method. Record fields are bound as locals
+  from the first (target) parameter."
+  [fields impls]
+  (cons 'fn
+        (map (fn [impl]
+               (let [params (second impl)
+                     body (drop 2 impl)
+                     body (if (and (next body) (map? (first body))) (rest body) body)
+                     this (when (vector? params) (first params))
+                     bindings (if (and this (seq fields))
+                                (vec (mapcat
+                                      (fn [f]
+                                        [(symbol (str f))
+                                         (list 'get this (keyword (str f)))])
+                                      fields))
+                                [])]
+                 (cons params
+                       (if (seq bindings)
+                         [(list* 'let bindings body)]
+                         body))))
+             impls)))
+
+(defn- impl-map-expr [fields groups env]
+  (str "{"
+       (str/join ", "
+                 (map (fn [entry]
+                        (str (dart-string (nth entry 0)) ": "
+                             (expr (impl-fn fields (nth entry 1)) env)))
+                      (seq groups)))
+       "}"))
+
+(defn- type-test-expr [sym env]
+  (let [s (str sym)
+        info (type-info sym env)]
+    (cond
+      (or (= s "Object") (= s "Any")) "((dynamic v) => true)"
+      (or (nil? sym) (= s "nil") (= s "Nil")) "((dynamic v) => v == null)"
+      (= (:kind info) "record")
+      (str "((dynamic v) => v is _Record && v.type.name == "
+           (dart-string (:name info)) ")")
+      (= (:kind info) "type")
+      (str "((dynamic v) => v is _TypeValue && v.type.name == "
+           (dart-string (:name info)) ")")
+      :else (str "((dynamic v) => v is " (munge s) ")"))))
+
+(defn- defprotocol-form [form env]
+  (let [nm (second form)
+        methods (protocol-method-names form)
+        full (get (get env :protocols) (str nm)
+                  (str (get env :current-ns) "/" nm))
+        var-name (get env (str nm) (munge (str nm)))]
+    (join-lines
+     (cons (str "final dynamic " var-name " = _rt_protocol("
+                (dart-string full) ", ["
+                (str/join ", " (map dart-string methods)) "]);")
+           (map (fn [m]
+                  (str "final dynamic " (get env m (munge m))
+                       " = _rt_variadic((List<dynamic> args) => "
+                       "_rt_protocol_call(" (dart-string full) ", "
+                       (dart-string m) ", args));"))
+                methods)))))
+
+(defn- defrecord-form [form env kind]
+  (let [nm (second form)
+        tail (drop 2 form)
+        tail (if (and (next tail) (string? (first tail))) (rest tail) tail)
+        fields (first tail)
+        groups (group-impls (impl-entries (rest tail)) env)
+        full (str (get env :current-ns) "." nm)
+        type-name (get env (str nm) (munge (str nm)))
+        ctor-name (get env (str "->" nm) (munge (str "->" nm)))
+        mapctor-name (get env (str "map->" nm) (munge (str "map->" nm)))
+        methods (when (seq groups) (impl-map-expr fields groups env))
+        type-fn (if (= kind "type") "_rt_deftype_type" "_rt_record_type")]
+    (str "final dynamic " type-name " = " type-fn "("
+         (dart-string full) ", ["
+         (str/join ", " (map #(dart-string (str %)) fields)) "]"
+         (when methods (str ", " methods)) ");\n"
+         "final dynamic " ctor-name
+         " = _rt_variadic((List<dynamic> args) => _rt_record_new("
+         type-name ", args));\n"
+         (when (= kind "record")
+           (str "final dynamic " mapctor-name
+                " = _rt_variadic((List<dynamic> args) => _rt_record_from_map("
+                type-name ", args.isEmpty ? null : args[0]));")))))
+
+(defn- extend-type-form [form env]
+  (let [type-sym (second form)
+        groups (group-impls (impl-entries (drop 2 form)) env)
+        info (type-info type-sym env)]
+    (str "_rt_extend(" (type-test-expr type-sym env) ", "
+         (impl-map-expr [] groups env)
+         (when info (str ", " (dart-string (:name info)))) ")")))
+
+(defn- extend-protocol-form [form env]
+  (let [proto (second form)
+        by-type (reduce (fn [acc entry]
+                          (let [type-sym (nth entry 0)
+                                impl (nth entry 1)
+                                k (str type-sym)
+                                key (impl-key proto (first impl) env)
+                                current (get acc k {:sym type-sym :methods {}})
+                                methods (:methods current)]
+                            (assoc acc k
+                                   {:sym type-sym
+                                    :methods (assoc methods key
+                                                    (conj (get methods key []) impl))})))
+                        {} (impl-entries (drop 2 form)))]
+    (map (fn [entry]
+           (let [item (nth entry 1)
+                 type-sym (:sym item)
+                 methods (:methods item)
+                 info (type-info type-sym env)]
+             (str "_rt_extend(" (type-test-expr type-sym env) ", {"
+                  (str/join ", "
+                            (map (fn [method]
+                                   (str (dart-string (nth method 0)) ": "
+                                        (expr (impl-fn [] (nth method 1)) env)))
+                                 (seq methods)))
+                  "}" (when info (str ", " (dart-string (:name info)))) ")")))
+         (seq by-type))))
+
+(defn- reify-expr [args env]
+  (str "_rt_reify(" (impl-map-expr [] (group-impls (impl-entries args) env) env) ")"))
+
+(defn- comprehension [bindings body env ind]
+  (if (empty? bindings)
+    (str (spaces ind) "yield " (expr body env) ";")
+    (let [binding (first bindings)
+          value (second bindings)
+          more (drop 2 bindings)]
+      (when (odd? (count bindings)) (unsupported "odd comprehension bindings" bindings))
+      (cond
+        (= binding :let)
+        (let [[env2 lines] (bind-all value env)]
+          (str (emit-lines lines ind) "\n" (comprehension more body env2 ind)))
+        (= binding :when)
+        (str (spaces ind) "if (" (truthy (expr value env)) ") {\n"
+             (comprehension more body env (inc ind)) "\n" (spaces ind) "}")
+        (= binding :while)
+        (str (spaces ind) "if (!" (truthy (expr value env)) ") break;\n"
+             (comprehension more body env ind))
+        (keyword? binding) (unsupported "comprehension modifier" binding)
+        :else
+        (let [item (fresh "item")
+              [env2 lines] (bind-pattern binding item env [])]
+          (str (spaces ind) "for (final " item " in _rt_iter(" (expr value env) ")) {\n"
+               (emit-lines lines (inc ind)) "\n"
+               (comprehension more body env2 (inc ind)) "\n"
+               (spaces ind) "}"))))))
+
+(defn- recur-values [args env]
+  (let [fixed (:recur-rest env)]
+    (if (nil? fixed)
+      (str "[" (str/join ", " (map #(expr % env) args)) "]")
+      (do
+        (when (not= (count args) (inc fixed))
+          (unsupported "recur arity mismatch" args))
+        (str "_rt_prepend_args([" (str/join ", " (map #(expr % env) (take fixed args)))
+             "], " (expr (last args) env) ")")))))
+
+(defn- special-form [form env ind]
+  (let [h (str (first form))
+        args (rest form)]
+    (cond
+      (= h "if") (if-expr (first args) (second args)
+                          (when (> (count args) 2) (nth args 2)) env)
+      (= h "if-not") (if-expr (list 'not (first args)) (second args)
+                              (when (> (count args) 2) (nth args 2)) env)
+      (= h "when") (if-expr (first args) (cons 'do (rest args)) nil env)
+      (= h "when-not") (if-expr (list 'not (first args)) (cons 'do (rest args)) nil env)
+      (= h "cond") (cond-result (vec args) env ind)
+      (= h "do") (do-expr args env ind)
+      (= h "await") (str "(await " (expr (first args) env) ")")
+      (= h "let") (let-expr (first args) (rest args) env ind)
+      (= h "fn") (fn-expr form env ind)
+      (= h "fn*") (fn-expr form env ind)
+      (= h "loop") (loop-expr (first args) (rest args) env ind)
+      (= h "not") (str "!" (truthy (expr (first args) env)))
+      (= h "and") (and-expr (vec args) env ind)
+      (= h "or") (or-expr (vec args) env ind)
+      (= h "quote") (quoted (first args) env)
+      (= h "case") (case-expr form env ind)
+      (= h "comment") "null"
+      (= h "new")
+      (let [t (first args)]
+        (if-let [info (type-info t env)]
+          (str "_rt_record_new(" (dart-string (:name info)) ", ["
+               (str/join ", " (map #(expr % env) (rest args))) "])")
+          (str (symbol-expr t env) "(" (dart-args (rest args) env) ")")))
+      (= h "throw") (str (iife-open env) " throw " (expr (first args) env) "; " (iife-close env 0))
+      (= h "recur")
+      (let [f (get env :loop)]
+        (if f
+          (str "_Recur(" f ", " (recur-values args env) ")")
+          (unsupported "recur outside loop/fn" form)))
+      (= h "deref")
+      (str (if (get env :async) "(await _rt_deref_async(" "_rt_deref(")
+           (expr (first args) env)
+           (if (get env :async) "))" ")"))
+      (= h "atom") (str "_Atom(" (expr (first args) env) ")")
+      (= h "set!")
+      (let [target (first args)
+            value (dart-arg (second args) env)]
+        (if (and (seq? target) (symbol? (first target))
+                 (str/starts-with? (str (first target)) ".-"))
+          (str (expr (second target) env) "."
+               (subs (str (first target)) 2) " = " value)
+          (str (expr target env) " = " value)))
+      (= h ".") (dot-call args env)
+      (= h "..") (expr (chain-form args) env)
+      (= h "try") (try-expr (vec args) env ind)
+      (= h "for") (str "_LazySeq(() sync* {\n"
+                         (comprehension (first args) (second args) env (inc ind))
+                         "\n" (spaces ind) "})")
+      (= h "lazy-seq") (str "_LazySeq(() sync* { yield* _rt_iter("
+                              (do-expr args env ind) "); })")
+      (= h "doseq") (doseq-expr (first args) (rest args) env ind)
+      (= h "dart-callback")
+      (let [params (first args)
+            target (fresh "callback")
+            values (mapv (fn [_] (fresh "arg")) params)
+            result-type (if-let [tag (:tag (meta form))] (type-hint tag env) "dynamic")
+            callback (fresh "native_callback")]
+        (str (iife-open env) " final " target " = " (expr (second args) env) "; " result-type " " callback "("
+             (str/join ", " (map #(str "dynamic " %) values)) ") { return _rt_invoke(" target ", ["
+             (str/join ", " values) "]); } return " callback "; " (iife-close env 0)))
+      (= h "ns") (unsupported "nested ns" form)
+      (= h "def") (unsupported "nested def" form)
+      (= h "defn") (unsupported "nested defn" form)
+      (= h "reify") (reify-expr (vec args) env)
+      (= h "delay") (str "_Delay(() => "
+                            (do-expr (vec args) (assoc env :async false) ind) ")")
+      (= h "future") (str "_rt_future(() async => "
+                           (do-expr (vec args) (assoc env :async true) ind) ")")
+      (= h "dosync") (do-expr (vec args) env ind)
+      (= h "while")
+      (str (iife-open env)
+           (spaces (inc ind)) "while ("
+           (truthy (expr (first args) env)) ") {\n"
+           (when (next args)
+             (str (join-lines (map #(stmt % env (+ ind 2)) (rest args))) "\n"))
+           (spaces (inc ind)) "}\n"
+           (spaces (inc ind)) "return null;\n"
+           (iife-close env ind))
+      (= h "assert")
+      (str "_rt_assert(" (expr (first args) env) ", () => "
+           (if (> (count args) 1)
+             (expr (second args) env)
+             (dart-string (str "Assert failed: " (pr-str (first args)))))
+           ")")
+      (= h "time")
+      (let [sw (fresh "stopwatch")
+            value (fresh "timed")]
+        (str (iife-open env)
+             (spaces (inc ind)) "final " sw " = Stopwatch()..start();\n"
+             (spaces (inc ind)) "final " value " = " (expr (first args) env) ";\n"
+             (spaces (inc ind)) sw ".stop();\n"
+             (spaces (inc ind)) "_rt_println(['Elapsed time: ' + (" sw
+             ".elapsedMicroseconds / 1000).toString() + ' msecs']);\n"
+             (spaces (inc ind)) "return " value ";\n"
+             (iife-close env ind)))
+      (= h "letfn") (letfn-expr (first args) (rest args) env ind)
+      (= h "binding")
+      (let [pairs (vec (partition 2 (first args)))
+            body (rest args)
+            current (get env :current-ns)
+            entries (mapv (fn [p]
+                            [(or (dynamic-var-key (nth p 0) env)
+                                 (str current "/" (name (nth p 0))))
+                             (expr (nth p 1) env)])
+                          pairs)
+            values (str "{" (str/join ", " (map (fn [e]
+                                                 (str (dart-string (nth e 0)) ": " (nth e 1)))
+                                               entries)) "}")
+            call (str "_rt_binding_run(" values ", "
+                      (expr (list 'fn [] (cons 'do body)) env) ")")]
+        ;; A zone carries the bindings across await and nested async work.
+        (if (contains-await? body) (str "(await " call ")") call))
+      (contains? #{"defmulti" "defmethod"} h)
+      (unsupported (str h " at non-top level") form)
+      (contains? #{"defprotocol" "defrecord" "deftype" "extend-type" "extend-protocol"
+                   "definterface"} h)
+      (unsupported (str "nested " h) form)
+      :else nil)))
+
+(defn- expr-raw [form env]
+  (let [form (expand form)]
+    (cond
+      (nil? form) "null"
+      (true? form) "true"
+      (false? form) "false"
+      (number? form) (str form)
+      (string? form) (dart-string form)
+      (keyword? form) (kw-expr form)
+      (symbol? form) (symbol-expr form env)
+      (and (vector? form) (= "dart" (:cljd2dart/tag (meta form))))
+      (str "<" (if-let [tag (:tag (meta form))] (type-hint tag env) "dynamic") ">["
+           (str/join ", " (map #(dart-arg % env) form)) "]")
+      (vector? form) (str "_Vector([" (str/join ", " (map #(expr % env) form)) "])")
+      (set? form) (str "_rt_set(["
+                       (str/join ", " (map #(expr % env) form))
+                       "])")
+      (map? form) (str "_rt_hash_map(["
+                       (str/join ", " (mapcat (fn [e] [(expr (nth e 0) env) (expr (nth e 1) env)]) (seq form)))
+                       "])")
+      (seq? form)
+      (if (empty? form)
+        "const _EmptyList()"
+        (let [h (first form)]
+          (if (symbol? h)
+            (or (special-form form env 0)
+                (call-expr h (rest form) env 0))
+            (call-expr h (rest form) env 0))))
+      :else (str form))))
+
+(defn- locate-error
+  "Prefix a compile error with the innermost known source position. Forms
+  without position (e.g. built by a macro) leave the error to an outer form."
+  [error source line column]
+  (if (or (nil? line) (:cljd2dart/located (ex-data error)))
+    error
+    (ex-info (str (or source "REPL") ":" line ":" column ": "
+                  (let [msg (str error)]
+                    (if (str/starts-with? msg "Exception: ") (subs msg 11) msg)))
+             {:cljd2dart/located true})))
+
+(defn expr [form env]
+  (let [metadata (meta form)
+        line (:line metadata)
+        column (or (:column metadata) 1)
+        source (or (:file metadata) (:source-name env))
+        code (try (expr-raw form env)
+               (catch Object error
+                 (throw (locate-error error source line column))))]
+    (if (and (:diagnostics env) line (seq? form) (not (contains? #{'quote 'fn 'fn*} (first form))))
+      (str "_rt_at(" (dart-string source) ", " line ", " column ", () => " code ")")
+      code)))
+
+;; ---------------------------------------------------------------------------
+;; Statement emitter
+;; ---------------------------------------------------------------------------
+
+(defn- stmt-block [form env ind]
+  (if (and (seq? form) (symbol? (first form))
+           (= (str (first form)) "do"))
+    (join-lines (map #(stmt % env ind) (rest form)))
+    (stmt form env ind)))
+
+(defn- if-stmt [test then else env ind]
+  (str (spaces ind) "if (_rt_truthy(" (expr test env) ")) {\n"
+       (stmt-block then env (inc ind)) "\n"
+       (spaces ind) "}"
+       (when else
+         (str " else {\n"
+              (stmt-block else env (inc ind)) "\n"
+              (spaces ind) "}"))))
+
+(defn- cond-stmt [clauses env ind]
+  (let [pairs (vec (partition 2 clauses))]
+    (if (empty? pairs)
+      (str (spaces ind) ";")
+      (let [pair (first pairs)
+            test (nth pair 0)
+            body (nth pair 1)
+            rest-clauses (vec (apply concat (vec (rest pairs))))]
+        (if (or (= (str test) ":else") (true? test))
+          (stmt-block body env ind)
+          (str (spaces ind) "if (_rt_truthy(" (expr test env) ")) {\n"
+               (stmt-block body env (inc ind)) "\n"
+               (spaces ind) "}"
+               (when (seq rest-clauses)
+                 (str " else {\n"
+                      (cond-stmt rest-clauses env (inc ind)) "\n"
+                      (spaces ind) "}"))))))))
+
+(defn- let-stmt [bindings body env ind]
+  (let [[env2 lines] (bind-all bindings env)]
+    (str (spaces ind) "{\n"
+         (when (seq lines) (str (emit-lines lines (inc ind)) "\n"))
+         (join-lines (map #(stmt % env2 (inc ind)) body)) "\n"
+         (spaces ind) "}")))
+
+(defn- doseq-expr [bindings body env ind]
+  (str (iife-open env)
+       (doseq-stmt bindings body env (inc ind)) "\n"
+       (spaces (inc ind)) "return null;\n"
+       (iife-close env ind)))
+
+(defn- try-expr [args env ind]
+  (let [[body catches finally]
+        (loop [xs (vec args) body [] catches [] finally nil]
+          (if (empty? xs)
+            [body catches finally]
+            (let [x (first xs)
+                  h (when (and (seq? x) (symbol? (first x))) (str (first x)))]
+              (cond
+                (= h "catch")
+                (recur (vec (rest xs)) body (conj catches (vec (rest x))) finally)
+                (= h "finally")
+                (recur (vec (rest xs)) body catches (vec (rest x)))
+                :else
+                (recur (vec (rest xs)) (conj body x) catches finally)))))]
+    (str (iife-open env)
+         (spaces (inc ind)) "try {\n"
+         (emit-body body env (+ ind 2)) "\n"
+         (spaces (inc ind)) "}"
+         (join-lines
+          (map (fn [clause]
+                 (let [typed? (>= (count clause) 3)
+                       type-expr (when typed? (expr (nth clause 0) env))
+                       binding (if typed? (nth clause 1) (nth clause 0))
+                       handler-body (if typed? (drop 2 clause) (rest clause))
+                       v (fresh (str binding))
+                       env2 (assoc env (str binding) v)]
+                   (str (when typed? (str " on " type-expr))
+                        " catch (" v ") {\n"
+                        (emit-body handler-body env2 (+ ind 2)) "\n"
+                        (spaces (inc ind)) "}")))
+               catches))
+         (when (seq finally)
+           (str " finally {\n"
+                (join-lines (map #(stmt % env (+ ind 2)) finally)) "\n"
+                (spaces (inc ind)) "}"))
+         "\n" (iife-close env ind))))
+
+(defn- doseq-stmt [bindings body env ind]
+  (when (odd? (count bindings))
+    (unsupported "odd doseq bindings" bindings))
+  (let [pairs (vec (partition 2 bindings))]
+    (if (empty? pairs)
+      (join-lines (map #(stmt % env ind) body))
+      (let [pair (first pairs)
+            binding (nth pair 0)
+            coll (nth pair 1)
+            rest-bindings (vec (apply concat (vec (rest pairs))))]
+        (cond
+          (= binding :let)
+          (let [[env2 lines] (bind-all coll env)]
+            (str (emit-lines lines ind) "\n" (doseq-stmt rest-bindings body env2 ind)))
+          (= binding :when)
+          (str (spaces ind) "if (" (truthy (expr coll env)) ") {\n"
+               (doseq-stmt rest-bindings body env (inc ind)) "\n" (spaces ind) "}")
+          (= binding :while)
+          (str (spaces ind) "if (!" (truthy (expr coll env)) ") break;\n"
+               (doseq-stmt rest-bindings body env ind))
+          (keyword? binding) (unsupported "doseq modifier" binding)
+          :else
+          (let [item (fresh "item")
+                [env2 lines] (bind-pattern binding item env [])]
+            (str (spaces ind) "for (final " item " in _rt_iter(" (expr coll env) ")) {\n"
+                 (when (seq lines) (str (emit-lines lines (inc ind)) "\n"))
+                 (doseq-stmt rest-bindings body env2 (inc ind)) "\n"
+                 (spaces ind) "}")))))))
+
+(defn- source-marker
+  "With source maps on, a comment line giving the position of form. Generated
+  lines up to the next marker map to it (see source_map.dart)."
+  [form env ind]
+  (when (:source-map env)
+    (let [m (meta form)]
+      (when (and (:line m) (seq? form)
+                 (not (contains? #{"do" "comment" "ns"} (str (first form)))))
+        (str (spaces ind) "// cljd-at: " (dec (:line m)) ":" (dec (or (:column m) 1)) "\n")))))
+
+(declare stmt*)
+
+(defn stmt [form env ind]
+  (str (source-marker form env ind) (stmt* form env ind)))
+
+(defn- stmt* [form env ind]
+  (let [form (expand form)]
+    (if (and (seq? form) (symbol? (first form)))
+      (let [h (str (first form))
+            args (rest form)]
+        (cond
+          (= h "if") (if-stmt (first args) (second args)
+                              (when (> (count args) 2) (nth args 2)) env ind)
+          (= h "if-not") (if-stmt (list 'not (first args)) (second args)
+                                  (when (> (count args) 2) (nth args 2)) env ind)
+          (= h "when") (if-stmt (first args) (cons 'do (rest args)) nil env ind)
+          (= h "when-not") (if-stmt (list 'not (first args)) (cons 'do (rest args)) nil env ind)
+          (= h "cond") (cond-stmt (vec args) env ind)
+          (= h "do") (stmt-block form env ind)
+          (= h "let") (let-stmt (first args) (rest args) env ind)
+          (= h "doseq") (doseq-stmt (first args) (rest args) env ind)
+          (= h "recur")
+          (let [f (get env :loop)]
+            (if f
+              (str (spaces ind) "return _Recur(" f
+                   ", " (recur-values args env) ");")
+              (unsupported "recur outside loop/fn" form)))
+          (= h "throw")
+          (str (spaces ind) "throw " (expr (first args) env) ";")
+          (= h "comment") ""
+          (= h "ns") ""
+          (= h "def") (unsupported "nested def" form)
+          (= h "defn") (unsupported "nested defn" form)
+          :else (str (spaces ind) (expr form env) ";")))
+      (str (spaces ind) (expr form env) ";"))))
+
+(defn- emit-body [forms env ind]
+  (let [forms (vec forms)]
+    (if (empty? forms)
+      (str (spaces ind) "return null;")
+      (let [init (butlast forms)
+            last-form (peek forms)]
+        (str (when (seq init)
+               (str (join-lines (map #(stmt % env ind) init)) "\n"))
+             (source-marker last-form env ind)
+             (spaces ind) "return " (expr last-form env) ";")))))
+
+;; ---------------------------------------------------------------------------
+;; Top-level forms
+;; ---------------------------------------------------------------------------
+
+
+(defn- eval-boot-source
+  "Registrations that expose every compiled var to the runtime interpreter.
+  They run once at program start, because Dart initializes top-level values
+  lazily and top-level statements are not allowed."
+  [registry]
+  (str "dynamic _rt_eval_boot() {\n"
+       (join-lines
+        (mapcat (fn [[module record]]
+                  (mapcat (fn [[nm var]]
+                            [(str "  _rt_eval_register(" (dart-string (str module "/" nm)) ", " var ");")
+                             (str "  _rt_eval_register(" (dart-string (str nm)) ", " var ");")])
+                          (:names record)))
+                registry))
+       "\n  return null;\n}\n"))
+
+(defn- defn-form [form env private?]
+  (let [nm (second form)
+        tail (drop 2 form)
+        tail (if (and (> (count tail) 1) (string? (first tail))) (rest tail) tail)
+        tail (if (and (seq tail) (map? (first tail))) (rest tail) tail)
+        params (first tail)
+        body (rest tail)
+        body (if (and (next body) (map? (first body))) (rest body) body)
+        name (get env (str nm) (if private? (str "_" (munge (str nm))) (munge (str nm))))
+        ;; `(defn ^int add [^int a] ...)` keeps the hint: Dart then type-checks
+        ;; the signature instead of treating everything as dynamic.
+        ret (if-let [tag (:tag (meta nm))] (type-hint tag env) "dynamic")
+        async? (boolean (contains-await? body))
+        [env2 sig pre] (if (and (vector? params) (not (some #(= '& %) params)))
+                         (bind-params params (assoc env :async async?)) [env [] []])]
+    (if (or (not (vector? params)) (some #(= '& %) params))
+      (str "dynamic " name " = " (fn-expr (list* 'fn nm tail) env 0) ";")
+      (str ret " " name "(" (str/join ", " sig) ")" (if async? " async" "") " {\n"
+           (when (seq pre) (str (emit-lines pre 1) "\n"))
+           (emit-body body (assoc env2 :loop (when-not async? name) :recur-rest nil) 1) "\n"
+           "}"))))
+
+(defn- def-form [form env private?]
+  (let [nm (second form)
+        tail (drop 2 form)
+        tail (if (and (> (count tail) 1) (string? (first tail))) (rest tail) tail)
+        ;; An attribute map only when a value follows it: (def m {...}) is a value.
+        tail (if (and (> (count tail) 1) (map? (first tail))) (rest tail) tail)
+        value (first tail)
+        name (get env (str nm) (if private? (str "_" (munge (str nm))) (munge (str nm))))
+        decl (if-let [tag (:tag (meta nm))]
+               (str (type-hint tag env) " " name)
+               (str "dynamic " name))]
+    (if (nil? value)
+      (str decl ";")
+      (str decl " = "
+           (if-let [tag (:tag (meta nm))]
+             (tag-cast tag (expr value env) env)
+             (expr value env))
+           ";"))))
+
+(def ^:private top-inits (atom []))
+
+(defn- top-form [form env]
+  (let [form (expand form)]
+    (if (and (seq? form) (symbol? (first form)))
+      (let [h (str (first form))
+            nm (when (> (count form) 1) (second form))]
+        (cond
+          (= h "ns") ""
+          (= h "comment") ""
+          (= h "do") (join-lines (map #(top-form % env) (rest form)))
+          (= h "def") (def-form form env (= true (:private (meta nm))))
+          (= h "defonce") (def-form form env (= true (:private (meta nm))))
+          (= h "defn") (defn-form form env (= true (:private (meta nm))))
+          (= h "defn-") (defn-form form env true)
+          (= h "defmulti")
+          (let [tail (drop 2 form)
+                tail (if (and (next tail) (string? (first tail))) (rest tail) tail)
+                tail (if (and (next tail) (map? (first tail))) (rest tail) tail)
+                name (get env (str nm) (munge (str nm)))]
+            (str "final dynamic " name " = _rt_defmulti("
+                 (dart-string (str (get env :current-ns) "/" nm)) ", "
+                 (expr (first tail) env) ");"))
+          (= h "defmethod")
+          (let [init (fresh "method")]
+            (swap! top-inits conj init)
+            (str "final dynamic " init " = _rt_add_method("
+                 (symbol-expr nm env) ", " (expr (nth form 2) env) ", "
+                 (fn-expr (list* 'fn nm (drop 3 form)) env 0) ");"))
+          (= h "defmacro") ""
+          (= h "defprotocol") (defprotocol-form form env)
+          (= h "definterface") (defprotocol-form form env)
+          (= h "defrecord") (defrecord-form form env "record")
+          (= h "deftype") (defrecord-form form env "type")
+          (= h "extend-type")
+          (let [name (fresh "extend")]
+            (swap! top-inits conj name)
+            (str "final dynamic " name " = " (extend-type-form form env) ";"))
+          (= h "extend-protocol")
+          (join-lines
+           (map (fn [expression]
+                  (let [name (fresh "extend")]
+                    (swap! top-inits conj name)
+                    (str "final dynamic " name " = " expression ";")))
+                (extend-protocol-form form env)))
+          (= h "declare") ""
+          :else (let [name (fresh "top_init")]
+                  (swap! top-inits conj name)
+                  (str "final dynamic " name " = " (expr form env) ";"))))
+      (stmt form env 0))))
+
+;; ---------------------------------------------------------------------------
+;; ns / imports
+;; ---------------------------------------------------------------------------
+
+(defn- parse-require-spec [spec imports aliases refers]
+  (let [lib (first spec)
+        opts (vec (rest spec))]
+    (if (string? lib)
+      (let [as (loop [i 0 a nil]
+                 (if (< i (count opts))
+                   (if (= (nth opts i) :as)
+                     (nth opts (inc i))
+                     (recur (+ i 2) a))
+                   a))
+            refer (loop [i 0 r []]
+                    (if (< i (count opts))
+                      (if (= (nth opts i) :refer)
+                        (vec (nth opts (inc i)))
+                        (recur (+ i 2) r))
+                      r))
+            alias-name (when as (str as))
+            target-alias (when (or as (seq refer)) (str @import-prefix (or alias-name (fresh "import"))))
+            import-line (str "import " (dart-string lib)
+                             (if target-alias (str " as " target-alias) "")
+                             (if (and (seq refer) (nil? target-alias))
+                               (str " show " (str/join ", " (map str refer)))
+                               "")
+                             ";")
+            refers2 (reduce (fn [m x]
+                              (assoc m (str x) (if target-alias (str target-alias "." x) (str x))))
+                            refers refer)]
+        [(conj imports import-line)
+         (if alias-name (assoc aliases alias-name target-alias) aliases)
+         refers2])
+      (let [lib-str (str lib)
+            alias-name (loop [i 0 a nil]
+                         (if (< i (count opts))
+                           (if (= (nth opts i) :as)
+                             (nth opts (inc i))
+                             (recur (+ i 2) a))
+                           a))
+            a (when alias-name (str alias-name))]
+        (cond
+          (or (= lib-str "cljd.core") (= lib-str "clojure.core"))
+          [imports aliases refers]
+          (= lib-str "cljd.string")
+          [imports (assoc aliases (or a "str") "cljd.string") refers]
+          (= lib-str "cljd.set")
+          [imports (assoc aliases (or a "set") "cljd.set") refers]
+          (= lib-str "cljd.flutter")
+          (let [alias-name (or a "f")]
+            [(conj imports "import 'package:flutter/material.dart' as _flutter;")
+             (assoc aliases alias-name "_flutter")
+             refers])
+          (contains? @module-registry lib-str)
+          (let [record (get @module-registry lib-str)
+                specs (apply hash-map opts)
+                referred (:refer specs)
+                names (if (= referred :all) (keys (:names record)) referred)
+                refers (reduce (fn [out sym]
+                                 (if-let [target (get (:names record) (str sym))]
+                                   (assoc out (str sym) target) out)) refers names)]
+            [imports (assoc aliases (or a lib-str) (str "module:" lib-str)) refers])
+          (contains? #{"clojure.spec.alpha" "cljs.spec.alpha" "cljd.spec" "cljd2dart.spec"
+                       "clojure.spec.gen.alpha" "clojure.spec.test.alpha"} lib-str)
+          [imports (assoc aliases (or a "s") lib-str) refers]
+          :else (unsupported (str "required namespace " lib-str) spec))))))
+
+(defn- parse-ns [form]
+  (let [nm (second form)
+        tail (drop 2 form)
+        clauses (filter list? tail)]
+    (loop [cs (vec clauses) imports [] aliases {} refers {}]
+      (if (empty? cs)
+        [imports aliases refers (str nm)]
+        (let [clause (first cs)
+              kw (first clause)]
+          (if (= kw :require)
+            (let [[imports2 aliases2 refers2]
+                  (reduce (fn [state spec]
+                            (let [[imports aliases refers] state]
+                              (parse-require-spec spec imports aliases refers)))
+                          [imports aliases refers]
+                          (rest clause))]
+              (recur (vec (rest cs)) imports2 aliases2 refers2))
+            (recur (vec (rest cs)) imports aliases refers)))))))
+
+;; ---------------------------------------------------------------------------
+;; Public API
+;; ---------------------------------------------------------------------------
+
+(def ^:private placeholder-prev
+  #{"(" "[" "{" "," " " "\t" "\n" "\r"})
+
+(def ^:private placeholder-next
+  #{"(" ")" "[" "]" "{" "}" "," ";" " " "\t" "\n" "\r"})
+
+(def ^:private flutter-directives #{"let" "watch" "key" "when" "bypass"})
+
+(defn- inject-named-arg
+  "Append key/value as a Dart named argument to a call form."
+  [form key value]
+  (if (seq? form)
+    (concat form [key value])
+    (list form key value)))
+
+(defn- flutter-segments
+  "Split f/widget arguments into widget forms and directives. A leading dotted
+  symbol names the argument the next form is threaded into (default :child)."
+  [items]
+  (loop [xs (vec items) out []]
+    (if (empty? xs)
+      out
+      (let [x (first xs)]
+        (cond
+          (and (symbol? x) (str/starts-with? (str x) ".") (not= (str x) "."))
+          (if (> (count xs) 1)
+            (recur (vec (drop 2 xs)) (conj out {:kind :form :key x :form (second xs)}))
+            (unsupported "missing form after widget argument" x))
+
+          (and (keyword? x) (contains? flutter-directives (name x)))
+          (if (> (count xs) 1)
+            (recur (vec (drop 2 xs)) (conj out {:kind (keyword (name x)) :spec (second xs)}))
+            (unsupported "missing value after widget directive" x))
+
+          :else
+          (recur (vec (rest xs)) (conj out {:kind :form :key :child :form x})))))))
+
+(defn- flutter-watch-form [spec child]
+  (let [spec (vec spec)
+        binding (first spec)
+        source (second spec)
+        as (loop [xs (vec (drop 2 spec)) as nil]
+             (if (empty? xs)
+               as
+               (if (= (first xs) :as)
+                 (second xs)
+                 (recur (vec (drop 2 xs)) as))))
+        body (if (some? as) (list 'let [as source] child) child)]
+    (list '_rt_flutter_watch source (list 'fn [binding] body))))
+
+(defn- flutter-chain
+  "Thread widget forms into each other from the inside out, as f/widget does.
+  A form's key names the argument of the enclosing widget that receives it."
+  [items]
+  (let [segments (vec (flutter-segments items))]
+    (if (empty? segments)
+      nil
+      (loop [i (dec (count segments)) acc nil]
+        (if (< i 0)
+          (:form acc)
+          (let [seg (nth segments i)
+                kind (:kind seg)
+                child (when acc (:form acc))
+                child-key (or (when acc (:key acc)) :child)
+                acc2 (cond
+                       (= kind :form)
+                       {:form (if (nil? child)
+                                (:form seg)
+                                (inject-named-arg (:form seg) child-key child))
+                        :key (:key seg)}
+                       (= kind :let)
+                       {:form (list 'let (:spec seg) child) :key child-key}
+                       (= kind :watch)
+                       {:form (flutter-watch-form (:spec seg) child) :key child-key}
+                       (= kind :key)
+                       {:form (if (nil? child)
+                                nil
+                                (inject-named-arg child :key (:spec seg)))
+                        :key child-key}
+                       (= kind :when)
+                       {:form (list 'if (:spec seg) child nil) :key child-key}
+                       (= kind :bypass)
+                       {:form (list 'if (:spec seg) (:spec seg) child) :key child-key}
+                       :else (unsupported "widget directive" seg))]
+            (recur (dec i) acc2)))))))
+
+(defn- flutter-call [nm args env]
+  (cond
+    (= nm "run") (str "_flutter.runApp(" (expr (flutter-chain args) env) ")")
+    (contains? #{"widget" "build"} nm) (expr (flutter-chain args) env)
+    :else (str "_flutter." nm "(" (dart-args args env) ")")))
+
+(def ^:private flutter-runtime
+  "
+// cljd.flutter support: watch a ref/atom/future/stream and rebuild.
+class _CljdWatcher extends _flutter.StatefulWidget {
+  final dynamic source;
+  final dynamic builder;
+  _CljdWatcher(this.source, this.builder);
+  @override
+  _flutter.State<_CljdWatcher> createState() => _CljdWatcherState();
+}
+
+class _CljdWatcherState extends _flutter.State<_CljdWatcher> {
+  final Object _key = Object();
+  dynamic _value;
+  bool _ready = false;
+  _rt_async.StreamSubscription<dynamic>? _subscription;
+
+  @override
+  void initState() {
+    super.initState();
+    final source = widget.source;
+    if (source is _Atom || source is _Ref) {
+      _value = _rt_deref(source);
+      _ready = true;
+      _rt_add_watch(source, _key, (key, ref, oldValue, newValue) {
+        if (mounted) setState(() { _value = newValue; });
+      });
+    } else if (source is _rt_async.Future) {
+      source.then((value) {
+        if (mounted) setState(() { _value = value; _ready = true; });
+      });
+    } else if (source is _rt_async.Stream) {
+      _subscription = source.listen((value) {
+        if (mounted) setState(() { _value = value; _ready = true; });
+      });
+    } else {
+      _value = source;
+      _ready = true;
+    }
+  }
+
+  @override
+  void dispose() {
+    final source = widget.source;
+    if (source is _Atom || source is _Ref) _rt_remove_watch(source, _key);
+    _subscription?.cancel();
+    super.dispose();
+  }
+
+  @override
+  _flutter.Widget build(_flutter.BuildContext context) {
+    if (!_ready) return const _flutter.SizedBox.shrink();
+    return widget.builder(_value) as _flutter.Widget;
+  }
+}
+
+dynamic _rt_flutter_watch(dynamic source, dynamic builder) =>
+    _CljdWatcher(source, builder);
+")
+
+(defn- ns-form? [form]
+  (and (seq? form) (symbol? (first form)) (= (str (first form)) "ns")))
+
+(defn transpile-forms
+  "Link modules into standalone Dart. Metadata records source and macro call sites."
+  [forms opts]
+  (let [_ (reset! top-inits [])
+        forms (vec forms)
+        ns-forms (filter ns-form? forms)
+        entry (or (:entry opts) (str (second (first ns-forms))) "user")
+        modules (vec (distinct (cons entry (map #(str (second %)) ns-forms))))
+        registry
+        (into {} (map-indexed
+          (fn [i module]
+            (let [prefix (if (= module entry) "" (str "_m" i "_"))
+                  defs (filter (fn [form]
+                                 (and (seq? form) (contains? #{"def" "defonce" "defn" "defn-"} (str (first form)))
+                                      (= module (or (:cljd/ns (meta form)) entry)))) forms)
+                  private (set (map #(str (second %))
+                                 (filter #(or (= 'defn- (first %)) (:private (meta (second %)))) defs)))
+                  decls (filter (fn [form]
+                                  (and (seq? form) (seq (declared-names form))
+                                       (= module (or (:cljd/ns (meta form)) entry)))) forms)
+                  names (into {} (mapcat (fn [form]
+                                           (map (fn [nm]
+                                                  [nm (str prefix (when (contains? private nm) "_")
+                                                           (if (and (= module entry) (= nm "main"))
+                                                             "_cljd_main" (munge nm)))])
+                                                (declared-names form))) decls))]
+              [module {:prefix prefix :names names :private private}])) modules))
+        _ (reset! module-registry registry)
+        dynamic-vars (set (keep (fn [form]
+                                  (when (and (seq? form)
+                                             (contains? #{"def" "defonce"} (str (first form))))
+                                    (let [nm (second form)]
+                                      (when (:dynamic (meta nm))
+                                        (str (or (:cljd/ns (meta form)) entry) "/" nm)))))
+                                forms))
+        _ (reset! dynamic-var-registry dynamic-vars)
+        record-types (into {} (map (fn [form]
+                                     (let [h (str (first form))
+                                           nm (str (second form))
+                                           module (or (:cljd/ns (meta form)) entry)]
+                                       [nm {:name (str module "." nm)
+                                            :kind (if (= h "defrecord") "record" "type")}]))
+                                   (filter (fn [form]
+                                             (and (seq? form) (symbol? (first form))
+                                                  (contains? #{"defrecord" "deftype"} (str (first form)))))
+                                           forms)))
+        protocol-defs (into {} (map (fn [form]
+                                      (let [nm (str (second form))
+                                            module (or (:cljd/ns (meta form)) entry)]
+                                        [nm (str module "/" nm)]))
+                                    (filter (fn [form]
+                                              (and (seq? form) (symbol? (first form))
+                                                   (contains? #{"defprotocol" "definterface"} (str (first form)))))
+                                            forms)))
+        namespaces (into {} (map #(vector (str (second %)) %) ns-forms))
+        envs (into {} (map (fn [module]
+                            (let [record (get registry module)
+                                  _ (reset! import-prefix (:prefix record))
+                                  [imports aliases refers current]
+                                  (if-let [ns-form (get namespaces module)] (parse-ns ns-form) [[] {} {} module])
+                                  module-targets (set (mapcat (fn [[_ r]] (vals (:names r))) registry))]
+                              [module (merge (:names record)
+                                      {:current-ns current :imports aliases :refers refers :dart-imports imports
+                                       :prefix (:prefix record)
+                                       :record-types record-types
+                                       :protocols protocol-defs
+                                       :module-refers (set (map first (filter #(contains? module-targets (second %)) refers)))
+                                       :global-names (:names record)
+                                       :globals (into (set (keys (:names record))) dynamic-vars)
+                                       :dynamic-vars dynamic-vars})])) modules))
+        body (join-lines
+          (map-indexed (fn [i form]
+            (when-not (ns-form? form)
+              (let [module (or (:cljd/ns (meta form)) entry)
+                    location (or (when-let [line (:line (meta form))] [(dec line) (dec (or (:column (meta form)) 1))])
+                                 (get (:locations opts) i))
+                    env (assoc (get envs module) :source-name (or (:file (meta form)) (:source-name opts))
+                                                    :diagnostics (:diagnostics opts)
+                                                    :source-map (:source-map opts true))
+                    code (try (top-form form env)
+                           (catch Object error
+                             (throw (locate-error error (:source-name env)
+                                                  (some-> (first location) inc) (inc (or (second location) 0))))))]
+                (if (and location (:source-map opts true))
+                  (let [file (:file (meta form))
+                        file (when (and file (not= file (get opts :primary-file (:source-name opts)))) (str " " file))]
+                    (str "// cljd-source: " (first location) ":" (second location) file
+                         "\n" code "\n// cljd-source-end"))
+                  code)))) forms))
+        flutter? (boolean (some (fn [e]
+                                   (some #(= "_flutter" %) (vals (:imports e))))
+                                 (vals envs)))
+        imports (distinct (mapcat :dart-imports (vals envs)))
+        header (str "// GENERATED by cljd2dart. Do not edit.\n"
+                    "// Source: " (get opts :source-name "<input>") "\n"
+                    "// ignore_for_file: type=lint, unnecessary_cast, unused_import, unused_local_variable, "
+                    "unused_element, unused_catch_clause, dead_code\n"
+                    "import 'dart:collection' as _rt_coll;\nimport 'dart:io' as _rt_io;\nimport 'dart:math' as _rt_math;\nimport 'dart:async' as _rt_async;\n"
+                    (join-lines imports) "\n\n")
+        main-form (first (filter #(and (seq? %) (= 'defn (first %)) (= 'main (second %))
+                                       (= entry (or (:cljd/ns (meta %)) entry))) forms))
+        tail (when main-form
+               (let [parts (drop 2 main-form)
+                     params (first (drop-while #(or (string? %) (map? %)) parts))
+                     init (str "_rt_eval_boot(); "
+                               (when (seq @top-inits)
+                                 (str "for (final value in [" (str/join ", " @top-inits) "]) {} ")))
+                     call (str "_rt_invoke(_cljd_main, ["
+                               (when (seq params) "_Vector(args)") "]);\n")]
+                 (if (:stack-traces opts)
+                   (str "\nFuture<void> main(List<String> args) async {\n"
+                        "  try { " init "await " call " }\n"
+                        "  catch (error, stack) { _rt_io.stderr.writeln(_rt_format_error(error, stack)); _rt_io.exitCode = 1; }\n}\n")
+                   (str "\ndynamic main(" (when (seq params) "List<String> args") ") {\n  "
+                        init "return " call "}\n"))))]
+    (reset! import-prefix "")
+    (str header body "\n" (eval-boot-source registry) tail "\n// cljd2dart runtime\n" rt/runtime-source
+         (when flutter? (str "\n// cljd.flutter runtime\n" flutter-runtime))
+         "\n")))
+
+;; ---------------------------------------------------------------------------
+;; REPL support
+;; ---------------------------------------------------------------------------
+;;
+;; A REPL session is one Dart library that is hot reloaded for every form (see
+;; cljd2dart.repl). Hot reload keeps the value of existing top-level variables
+;; but does not re-run their initializers, so every definition becomes an
+;; untyped top-level variable that is assigned inside `_repl_eval`. This also
+;; gives Clojure's late binding: redefining a function affects its callers.
+
+(def ^:private repl-host
+  "Runs in the session VM. `_repl_eval` is looked up afresh on each call, so
+  the extension always runs the most recently reloaded form."
+  "
+Future<void> cljd_repl_host(String infoPath) async {
+  _rt_io.ProcessSignal.sigint.watch().listen((_) {});
+  _repl_dev.registerExtension('ext.cljd.eval', (method, params) async {
+    final out = <String, dynamic>{};
+    try {
+      final v = _repl_eval();
+      out['value'] = _rt_pr_str1(v);
+      _STAR_3 = _STAR_2;
+      _STAR_2 = _STAR_1;
+      _STAR_1 = v;
+    } catch (e) {
+      _STAR_e = e;
+      out['error'] = '$e';
+    }
+    await _rt_io.stdout.flush();
+    await _rt_io.stderr.flush();
+    return _repl_dev.ServiceExtensionResponse.result(_repl_json.jsonEncode(out));
+  });
+  final info = await _repl_dev.Service.controlWebServer(
+      enable: true, silenceOutput: true);
+  final tmp = _rt_io.File('$infoPath.tmp');
+  tmp.writeAsStringSync('${info.serverUri}');
+  tmp.renameSync(infoPath);
+}
+")
+
+(def repl-host-main
+  "Entry point of the session VM. It lives in its own file so that a user
+  definition named `main` cannot collide with it."
+  "import 'session.dart' as session;
+
+void main(List<String> args) => session.cljd_repl_host(args[0]);
+")
+
+(defn repl-state
+  "The initial compiler state of a REPL session."
+  []
+  {:ns "user"
+   :imports []
+   :aliases {"str" "cljd.string" "set" "cljd.set"}
+   :refers {}
+   :protocols {}
+   :record-types {}
+   :decls #{"*1" "*2" "*3" "*e"}})
+
+(defn- repl-env [state]
+  {:imports (:aliases state)
+   :refers (:refers state)
+   :current-ns (:ns state)
+   :protocols (:protocols state)
+   :record-types (:record-types state)
+   :global-names (:decls state)
+   :globals (:decls state)})
+
+(defn- repl-require [state specs]
+  (let [[imports aliases refers]
+        (reduce (fn [acc spec]
+                  (let [[imports aliases refers] acc]
+                    (parse-require-spec spec imports aliases refers)))
+                [(:imports state) (:aliases state) (:refers state)]
+                specs)]
+    (assoc state :imports (vec (distinct imports)) :aliases aliases
+           :refers refers)))
+
+(defn- repl-ns [state form]
+  (repl-require (assoc state :ns (str (second form)))
+                (mapcat rest (filter (fn [c] (and (seq? c) (= :require (first c))))
+                                     (drop 2 form)))))
+
+(defn- unquote-form [form]
+  (if (and (seq? form) (= "quote" (str (first form)))) (second form) form))
+
+(defn- strip-def-tail
+  "Drop the optional docstring and attribute map after a definition's name."
+  [tail]
+  (let [tail (if (and (next tail) (string? (first tail))) (rest tail) tail)]
+    (if (and (next tail) (map? (first tail))) (rest tail) tail)))
+
+(defn- repl-assign [state nm value-form]
+  (let [state (update state :decls conj (str nm))
+        value (expr value-form (repl-env state))]
+    {:state state
+     :body (str "  " (munge (str nm)) " = " value ";\n  return null;")
+     :echo (str "#'" (:ns state) "/" nm)}))
+
+(defn- repl-protocol [state form]
+  (let [nm (second form)
+        full (str (:ns state) "/" nm)
+        methods (protocol-method-names form)
+        names (cons (str nm) methods)
+        state (-> state
+                  (assoc-in [:protocols (str nm)] full)
+                  (update :decls into names))
+        body (str "  " (munge (str nm)) " = _rt_protocol(" (dart-string full) ", ["
+                  (str/join ", " (map dart-string methods)) "]);\n"
+                  (join-lines
+                   (map (fn [m]
+                          (str "  " (munge m)
+                               " = _rt_variadic((List<dynamic> args) => "
+                               "_rt_protocol_call(" (dart-string full) ", "
+                               (dart-string m) ", args));"))
+                        methods))
+                  "\n  return null;")]
+    {:state state :body body :echo (str "#'" (:ns state) "/" nm)}))
+
+(defn- repl-record [state form kind]
+  (let [nm (second form)
+        tail (drop 2 form)
+        tail (if (and (next tail) (string? (first tail))) (rest tail) tail)
+        fields (first tail)
+        groups (group-impls (impl-entries (rest tail)) (repl-env state))
+        full (str (:ns state) "." nm)
+        names (if (= kind "record")
+                [(str nm) (str "->" nm) (str "map->" nm)]
+                [(str nm) (str "->" nm)])
+        state (-> state
+                  (assoc-in [:record-types (str nm)] {:name full :kind kind})
+                  (update :decls into names))
+        methods (when (seq groups) (impl-map-expr fields groups (repl-env state)))
+        type-fn (if (= kind "type") "_rt_deftype_type" "_rt_record_type")
+        body (str "  " (munge (str nm)) " = " type-fn "(" (dart-string full) ", ["
+                  (str/join ", " (map #(dart-string (str %)) fields)) "]"
+                  (when methods (str ", " methods)) ");\n"
+                  "  " (munge (str "->" nm))
+                  " = _rt_variadic((List<dynamic> args) => _rt_record_new("
+                  (munge (str nm)) ", args));\n"
+                  (when (= kind "record")
+                    (str "  " (munge (str "map->" nm))
+                         " = _rt_variadic((List<dynamic> args) => "
+                         "_rt_record_from_map(" (munge (str nm))
+                         ", args.isEmpty ? null : args[0]));\n"))
+                  "  return null;")]
+    {:state state :body body :echo (str "#'" (:ns state) "/" nm)}))
+
+(defn repl-compile-module
+  "Compile a required ClojureDart namespace (its expanded top-level forms)
+  into one REPL evaluation. Its definitions become session variables named
+  <module>__<name>, reachable as module/name, through aliases and refers."
+  [state module forms]
+  (let [prefix (str (munge (str/replace module "." "_")) "__")
+        definition? (fn [f] (and (seq? f) (seq (declared-names f))))
+        defs (filter definition? forms)
+        private (set (map #(str (second %))
+                          (filter #(or (= "defn-" (str (first %))) (:private (meta (second %)))) defs)))
+        names (into {} (mapcat (fn [f]
+                                 (map (fn [nm] [nm (str prefix (munge nm))])
+                                      (declared-names f))) defs))
+        protocols (into {} (map (fn [f]
+                                  [(str (second f)) (str module "/" (second f))])
+                                (filter #(and (seq? %) (contains? #{"defprotocol" "definterface"} (str (first %)))) forms)))
+        record-types (into {} (map (fn [f]
+                                     [(str (second f))
+                                      {:name (str module "." (second f))
+                                       :kind (if (= "defrecord" (str (first f))) "record" "type")}])
+                                   (filter #(and (seq? %) (contains? #{"defrecord" "deftype"} (str (first %)))) forms)))
+        modules (assoc (:modules state {}) module {:prefix prefix :names names :private private})
+        _ (reset! module-registry modules)
+        ns-form (first (filter ns-form? forms))
+        _ (reset! import-prefix "")
+        [imports aliases refers _] (if ns-form (parse-ns ns-form) [[] {} {} module])
+        env (merge names {:current-ns module :imports aliases :refers refers
+                          :prefix prefix
+                          :protocols protocols
+                          :record-types record-types
+                          :globals (into (:decls state) (keys names))})
+        body (join-lines
+               (for [f forms :when (not (ns-form? f))]
+                 (let [h (when (definition? f) (str (first f)))
+                       tail (when h (strip-def-tail (drop 2 f)))]
+                   (cond
+                     (contains? #{"defn" "defn-"} h)
+                     (str "  " (get names (str (second f))) " = "
+                          (expr (list* 'fn (second f) tail) env) ";")
+
+                     (contains? #{"defprotocol" "definterface"} h)
+                     (let [nm (str (second f))
+                           full (str module "/" nm)
+                           methods (protocol-method-names f)]
+                       (str "  " (get names nm) " = _rt_protocol("
+                            (dart-string full) ", ["
+                            (str/join ", " (map dart-string methods)) "]);\n"
+                            (join-lines
+                             (map (fn [m]
+                                    (str "  " (get names m)
+                                         " = _rt_variadic((List<dynamic> args) => "
+                                         "_rt_protocol_call(" (dart-string full) ", "
+                                         (dart-string m) ", args));"))
+                                  methods))))
+
+                     (contains? #{"defrecord" "deftype"} h)
+                     (let [nm (str (second f))
+                           tail (drop 2 f)
+                           tail (if (and (next tail) (string? (first tail))) (rest tail) tail)
+                           fields (first tail)
+                           groups (group-impls (impl-entries (rest tail)) env)
+                           methods (when (seq groups) (impl-map-expr fields groups env))
+                           type-fn (if (= h "deftype") "_rt_deftype_type" "_rt_record_type")
+                           kind (if (= h "defrecord") "record" "type")]
+                       (str "  " (get names nm) " = " type-fn "("
+                            (dart-string (str module "." nm)) ", ["
+                            (str/join ", " (map #(dart-string (str %)) fields)) "]"
+                            (when methods (str ", " methods)) ");\n"
+                            "  " (get names (str "->" nm))
+                            " = _rt_variadic((List<dynamic> args) => _rt_record_new("
+                            (get names nm) ", args));\n"
+                            (when (= kind "record")
+                              (str "  " (get names (str "map->" nm))
+                                   " = _rt_variadic((List<dynamic> args) => "
+                                   "_rt_record_from_map(" (get names nm)
+                                   ", args.isEmpty ? null : args[0]));\n"))))
+
+                     (= h "extend-type")
+                     (str "  " (extend-type-form f env) ";")
+
+                     (= h "extend-protocol")
+                     (join-lines (map #(str "  " % ";") (extend-protocol-form f env)))
+
+                     (and h (seq tail))
+                     (str "  " (get names (str (second f))) " = " (expr (first tail) env) ";")
+                     h nil
+                     :else (str "  " (expr f env) ";")))))]
+    {:state (assoc state :modules modules
+                         :decls (into (:decls state) (vals names))
+                         :protocols (merge (:protocols state) protocols)
+                         :record-types (merge (:record-types state) record-types)
+                         :imports (vec (distinct (concat (:imports state) imports))))
+     :body (str body "\n  return null;")}))
+
+(defn repl-compile
+  "Compile one top-level form. Returns {:state s :body dart :echo text}, where
+  body is the Dart body of `_repl_eval`, and echo, when present, is printed
+  instead of the form's value."
+  [state form]
+  (reset! module-registry (:modules state {}))
+  (let [form (expand form)
+        h (when (and (seq? form) (seq form) (symbol? (first form)))
+            (str (first form)))
+        args (when h (rest form))
+        nm (when (seq args) (first args))]
+    (cond
+      (= h "ns") {:state (repl-ns state form) :body "  return null;"}
+
+      (= h "require")
+      {:state (repl-require state (map unquote-form args))
+       :body "  return null;"}
+
+      (= h "declare")
+      {:state (update state :decls into (map str args))
+       :body "  return null;"}
+
+      (or (= h "def") (= h "defonce"))
+      (let [tail (strip-def-tail (rest args))]
+        (if (or (empty? tail)
+                (and (= h "defonce") (contains? (:decls state) (str nm))))
+          {:state (update state :decls conj (str nm))
+           :body "  return null;"
+           :echo (str "#'" (:ns state) "/" nm)}
+          (repl-assign state nm (first tail))))
+
+      (or (= h "defn") (= h "defn-"))
+      (let [tail (strip-def-tail (rest args))]
+        (repl-assign state nm (list* 'fn nm tail)))
+
+      (= h "defprotocol") (repl-protocol state form)
+
+      (= h "defrecord") (repl-record state form "record")
+      (= h "deftype") (repl-record state form "type")
+
+      (= h "extend-type")
+      {:state state
+       :body (str "  " (extend-type-form form (repl-env state)) ";\n  return null;")}
+
+      (= h "extend-protocol")
+      {:state state
+       :body (str (join-lines
+                   (map #(str "  " % ";")
+                        (extend-protocol-form form (repl-env state))))
+                  "\n  return null;")}
+
+      (= h "defmacro") (unsupported "defmacro" form)
+
+      :else {:state state
+             :body (str "  return " (expr form (repl-env state)) ";")})))
+
+(defn repl-source
+  "The complete Dart source of a session, with body as its current form."
+  [state body]
+  (str "// GENERATED by the cljd2dart REPL.\n"
+       "// ignore_for_file: type=lint\n"
+       "import 'dart:convert' as _repl_json;\n"
+       "import 'dart:developer' as _repl_dev;\n"
+       "import 'dart:collection' as _rt_coll;\n"
+                    "import 'dart:io' as _rt_io;\n"
+       "import 'dart:math' as _rt_math;\n"
+       "import 'dart:async' as _rt_async;\n"
+       (join-lines (:imports state))
+       "\n\n"
+       (str/join "\n" (map #(str "dynamic " (munge %) ";") (sort (:decls state))))
+       "\n\ndynamic _repl_eval() {\n" body "\n}\n"
+       repl-host
+       "\n"
+       rt/runtime-source
+       "\n"))

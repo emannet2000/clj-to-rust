@@ -1,0 +1,15 @@
+[package]
+name = "cljd2rust"
+version = "0.1.0"
+edition = "2021"
+description = "ClojureDart -> Rust source transpiler"
+license = "MIT"
+
+[[bin]]
+name = "cljd2rust"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+debug = false

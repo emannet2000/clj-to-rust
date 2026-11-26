@@ -1,0 +1,171 @@
+(ns cljd2dart.main
+  "Command line entry point for the cljd2dart transpiler."
+  (:require ["dart:io" :as io]
+            ["dart:async" :as async]
+            ["package:cljd2dart/source_map.dart" :as sm]
+            ["package:cljd2dart/interop.dart" :as interop]
+            [cljd2dart.expander :as expander]
+            [cljd.string :as str]
+            [cljd2dart.repl :as repl]
+            [cljd2dart.transpile :as t]))
+
+(def ^:private version "0.1.0")
+
+(defn- usage []
+  (println "cljd2dart - a small ClojureDart -> Dart source transpiler")
+  (println "")
+  (println "Usage:")
+  (println "  cljd2dart <input.cljd> [-o output.dart]")
+  (println "  cljd2dart <input.cljd> --stdout")
+  (println "  cljd2dart --repl")
+  (println "")
+  (println "Options:")
+  (println "  -o, --output <file>   Write Dart to <file>")
+  (println "      --stdout          Write Dart to standard output")
+  (println "      --source-map      Write an adjacent .dart.map (file output only)")
+  (println "      --source-path <dir>  Extra root for required namespaces (repeatable)")
+  (println "      --repl            Start an interactive REPL")
+  (println "  -h, --help            Show this help")
+  (println "  -v, --version         Show the version")
+  (println "")
+  (println "If no output is given, the input extension is replaced with .dart.")
+  (println "Use '-' as the input path to read ClojureDart source from stdin."))
+
+(defn- read-stdin []
+  (let [sb (StringBuffer.)]
+    (loop []
+      (let [line (.readLineSync io/stdin)]
+        (if (nil? line)
+          (.toString sb)
+          (do
+            (.write sb line)
+            (.write sb "\n")
+            (recur)))))))
+
+(defn- default-output [input]
+  (cond
+    (str/ends-with? input ".cljd") (str (subs input 0 (- (count input) 5)) ".dart")
+    (str/ends-with? input ".clj") (str (subs input 0 (- (count input) 4)) ".dart")
+    :else (str input ".dart")))
+
+(defn- parse-args [args]
+  (loop [xs (vec args) opts {:source-paths []}]
+    (if (empty? xs)
+      opts
+      (let [a (first xs)]
+        (cond
+          (or (= a "-h") (= a "--help"))
+          {:help true}
+
+          (or (= a "-v") (= a "--version"))
+          {:version true}
+
+          (or (= a "-o") (= a "--output"))
+          (if (> (count xs) 1)
+            (recur (vec (drop 2 xs)) (assoc opts :output (second xs)))
+            (throw (Exception. "missing value after -o/--output")))
+
+          (= a "--source-path")
+          (if (> (count xs) 1)
+            (recur (vec (drop 2 xs)) (update opts :source-paths conj (second xs)))
+            (throw (Exception. "missing value after --source-path")))
+
+          (= a "--stdout")
+          (recur (vec (rest xs)) (assoc opts :stdout true))
+
+          (= a "--source-map")
+          (recur (vec (rest xs)) (assoc opts :source-map true))
+
+          ;; Accepted for compatibility: macros are always expanded.
+          (= a "--macros")
+          (recur (vec (rest xs)) opts)
+
+          (and (str/starts-with? a "--") (not= a "-"))
+          (throw (Exception. (str "unknown option: " a)))
+
+          (nil? (:input opts))
+          (recur (vec (rest xs)) (assoc opts :input a))
+
+          :else
+          (throw (Exception. (str "unexpected argument: " a))))))))
+
+(defn read-file
+  "Text of the file at path, or nil when there is none."
+  [path]
+  (let [f (io/File. path)]
+    (when (.existsSync f) (.readAsStringSync f))))
+
+(defn absolute-path [p] (.-path (.-absolute (io/File. p))))
+
+(defn source-roots
+  "Extra roots for required namespaces: --source-path values, then src and
+  . of the working directory."
+  [source-paths]
+  (let [cwd (.-path io/Directory.current)]
+    (vec (concat (map absolute-path source-paths) [(str cwd "/src") cwd]))))
+
+(defn error-text
+  "A compile error as one line, prefixed with its position when known."
+  [error input]
+  (let [data (ex-data error)
+        msg (str (or (ex-message error) error))
+        msg (if (str/starts-with? msg "Exception: ") (subs msg 11) msg)]
+    (if (:line data)
+      (str (or (:file data) input) ":" (:line data) ":" (or (:column data) 1) ": " msg)
+      msg)))
+
+(defn- compile-file [opts]
+  (let [input (:input opts)
+        source (if (= input "-")
+                 (read-stdin)
+                 (.readAsStringSync (io/File. input)))
+        output (or (:output opts) (default-output input))
+        _ (when (and (:source-map opts) (:stdout opts))
+            (throw (Exception. "--source-map requires file output; omit --stdout")))
+        path (if (= input "-") "-" (absolute-path input))
+        program (expander/load-program {:source source :path path
+                                        :roots (source-roots (:source-paths opts))
+                                        :read-file read-file})
+        dart (await (interop/adaptInterop
+                      (t/transpile-forms (:forms program)
+                                         {:source-name input :entry (:entry program)
+                                          :primary-file path
+                                          :source-map (boolean (:source-map opts))})
+                      output))
+        map-file (str output ".map")
+        map-name (.-last (.-pathSegments (.-uri (io/File. map-file))))
+        mapped-dart (if (:source-map opts)
+                      (str dart "\n//# sourceMappingURL=" map-name "\n") dart)]
+    (if (:stdout opts)
+      (print dart)
+      (do
+        (when (:source-map opts)
+          (.writeAsStringSync (io/File. map-file)
+            (sm/buildSourceMap mapped-dart source
+              (if (= input "-") "<stdin>" (str (.-uri (.-absolute (io/File. input)))))
+              (.-last (.-pathSegments (.-uri (io/File. output))))
+              (into {} (map (fn [[k v]] [(str k) (str v)]) (:sources program))))))
+        (.writeAsStringSync (io/File. output) mapped-dart)
+        (println (str "wrote " output))))))
+
+(defn main [args]
+  (let [args (vec (or args []))]
+    (if (some (fn [a] (= a "--repl")) args)
+      (await (repl/repl-main))
+      (let [opts (parse-args args)]
+        (cond
+          (:help opts)
+          (usage)
+
+          (:version opts)
+          (println (str "cljd2dart " version))
+
+          (nil? (:input opts))
+          (do (usage) (io/exit 2))
+
+          :else
+          (try
+            (await (compile-file opts))
+            (catch Object error
+              (.writeln io/stderr (str "error: " (error-text error (:input opts))))
+              (io/exit 1))))))))
