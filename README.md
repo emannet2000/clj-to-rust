@@ -54,8 +54,10 @@ compiler diagnostics include locations in the REPL input.
 ## Tests
 
 ```sh
-cargo test                    # reader unit tests
+cargo test                    # unit tests: reader, persistent maps, lazy seqs,
+                              # compiler errors, source maps, REPL forms
 scripts/test_examples.sh      # transpile, rustc, run and diff examples/*.cljd
+selfhost/build.sh             # bootstrap, fixed point, examples, probe, CLI
 ```
 
 ## Self-hosting
@@ -79,8 +81,8 @@ That script:
 4. checks the fixed point `stage2.rs == stage3.rs`;
 5. checks that the Rust compiler and the self-hosted compiler emit
    byte-identical Rust for the compiler source (`stage1.rs == stage2.rs`);
-6. checks the supported `hello`, `features`, `macros`, and `more`
-   examples and the feature probes. A transpilation, Rust build, execution,
+6. checks the supported examples (all but `collections`) and the feature
+   probes. A transpilation, Rust build, execution,
    or output mismatch in any supported example fails the bootstrap.
 
 The sources are split by concern, all in plain Clojure:
@@ -103,65 +105,88 @@ compile `examples/macros.cljd` without running the bootstrap executable.
 ## Design
 
 - `src/reader.rs`: reader; forms carry source lines and columns.
+- `src/desugar.rs`: built-in macros, run by the macro expander so both
+  compilers share them: `letfn`, `for`, `while`, `doto`, `cond->`, `some->`,
+  `as->`, `condp`, `if-some`, `with-open`, `assert`, records, types,
+  protocols, `reify`, multimethods, lazy seqs, delays, typed `catch`
+  clauses and interop (`(.method x)`, `(Class. ...)`, `Class/member`).
+  A user macro with the same name wins.
 - `src/compiler.rs`: code generator. Each expression becomes one Rust
   expression of type `V`. Locals are `let` bindings in block expressions.
   `loop`/`recur` become labelled Rust loops. Closures copy the locals they
   can see, so they own their values. `try`/`throw` use `catch_unwind` and a
-  parked exception value.
+  parked exception value; `recur` inside a `try` or `binding` body parks its
+  arguments and the loop continues after the form. Globals are
+  `thread_local` `RefCell`s, so `binding` can rebind them.
 - `runtime/cljd_rt.rs`: the runtime, embedded in every output file.
-  `build.rs` scans it for `c_*`, `str_*` and `math_*` functions, so the
-  generator only emits calls to functions that exist.
+  `build.rs` scans it for `c_*`, `str_*`, `math_*` and `spec_*` functions,
+  so the generator only emits calls to functions that exist. Maps and sets
+  are persistent: a hash trie indexing an insertion-ordered persistent
+  vector, so lookups are near O(1), `assoc`/`dissoc` are O(log32 n) and
+  maps print in the order keys were added.
 
 ## Status
 
-Ported and tested:
+Supported:
 
 - Reader: lists, vectors, maps, sets, strings, chars, numbers, keywords,
   quote, deref, `#()`, `#{}`, `#_`, metadata (ignored).
-- `def`, `defn`/`defn-` (multi-arity, variadic, docstrings), `fn`
-  (including named `fn`), `let` (vector and map destructuring, `:keys`,
-  `:strs`, `:syms`, `:or`, `:as`, `&`), `loop`/`recur`, `if`, `if-not`,
-  `when`, `when-not`, `if-let`, `when-let`, `cond`, `case`, `do`, `and`,
-  `or`, `->`, `->>`, `doseq` (with `:when` and `:let`), `dotimes`,
-  `try`/`catch`/`finally` (one catch clause), `throw`, `quote`, `comment`.
-- Core functions: arithmetic, comparison, predicates, printing
-  (`println`, `pr-str`, `str`, ...), collections (vectors, lists, maps,
-  sets, `assoc`, `update`, `get-in`, `group-by`, ...), sequence functions
-  (`map`, `filter`, `reduce`, `take-while`, `partition-by`, ...), atoms
-  (`atom`, `deref`, `swap!`, `reset!`), `str/join` and friends,
-  `dart:math` functions (`math/sqrt`, ...).
-- Macros: `defmacro` (single and multi-arity), syntax-quote with `~`, `~@`
-  and `x#` auto-gensyms, `gensym`, destructuring in macro parameters, helper
-  `defn`s, and macros from required `.clj` namespaces found next to the input
-  (`macro-util.clj` for `macros.cljd`). Macro bodies run in a small
-  interpreter (`src/macros.rs`) that calls the same runtime functions as the
-  generated program. Syntax-quote in ordinary code builds data at run time.
-- `examples/` programs passing (output identical to the `.expected` file):
-  `hello`, `features`, `macros`, `more`.
-- Self-hosting: `selfhost/cljd2rust.clj` is a complete port of the reader,
-  compiler and CLI. Built with the Rust compiler, it reproduces itself
-  byte-for-byte (`selfhost/build.sh`), emits exactly the same Rust as the
-  Rust compiler for its own source, and translates and runs `hello`,
-  `features`, `macros`, `more` and `selfhost/tests/probe.clj`.
+- Special forms and macros: `def`, `defn`/`defn-` (multi-arity, variadic),
+  `fn`, `let`/`loop` with full destructuring, `recur` (also inside `try`
+  and `binding`), `if`/`when`/`cond`/`case`/`condp`, `if-let`/`when-let`/
+  `if-some`/`when-some`/`when-first`, `and`/`or`, threading macros
+  (`->`, `->>`, `cond->`, `cond->>`, `some->`, `some->>`, `as->`, `doto`,
+  `..`), `doseq`, `dotimes`, `for` (`:let`, `:when`, `:while`), `while`,
+  `letfn`, `binding`, `try`/`catch`/`finally` (several typed catches,
+  ClojureDart's untyped `(catch e ...)`), `throw`, `assert`, `with-open`,
+  `delay`, `future`, `dosync`, `locking`, `comment`, `declare`.
+- `defprotocol`/`definterface`, `defrecord` (map behaviour, `->R`,
+  `map->R`, `R.`), `deftype`, `extend-type`, `extend-protocol`, `reify`,
+  `satisfies?`; `defmulti`/`defmethod` with `:default` and `derive`/`isa?`
+  hierarchies.
+- Lazy sequences: `lazy-seq`, `iterate`, `repeatedly`, `repeat`, `cycle`,
+  `(range)`. Sequence functions (`map`, `filter`, `take`, `drop`,
+  `concat`, `mapcat`, `partition`, `distinct`, `flatten`, `for`, ...) stay
+  eager on collections and are lazy when given a lazy seq. `reduce` honours
+  `reduced`.
+- Core library: arithmetic, comparison, predicates, printing, collections,
+  sequences, atoms, volatiles, transients, refs/agents/promises (run
+  synchronously on one thread), exceptions (`ex-info`, `ex-message`,
+  `ex-data`, `ex-cause`), regular expressions (`re-seq`, `re-find`,
+  `re-matches`: literals, classes, `* + ?`), random numbers, arrays,
+  `clojure.string`, `dart:math`, and a subset of `clojure.spec.alpha`
+  (`def`, `and`, `or`, `keys`, `nilable`, `coll-of`, `valid?`, `conform`,
+  `explain-str`).
+- Interop: a table of common string, list and number methods, `Uri.`,
+  `List/generate`, `Math/...`, exception constructors, and `dart:io` files
+  (`File.`, `openSync`, `writeStringSync`, `lengthSync`, ...).
+- Macros: `defmacro`, syntax-quote, auto-gensyms, helper `defn`s, and
+  macros from required `.clj` namespaces next to the input.
+- Examples: 10 of the 11 `examples/*.cljd` programs produce their
+  `.expected` output with both compilers. `collections` does not; see below.
+- Self-hosting: `selfhost/cljd2rust.clj` reproduces itself byte-for-byte
+  and emits the same Rust as the Rust compiler.
 
-Not ported yet (each makes the transpiler report a compile error instead of
-emitting broken code):
+Not supported yet (the transpiler reports an error instead of emitting
+broken code):
 
-- Macro bodies: `loop`/`recur`, `->`, map destructuring beyond `:keys`,
-  `case`, and interop are not supported in macro code yet. `.cljd` namespaces
-  required by a program are not linked (only their macros are loaded).
-- Protocols, records, types, `reify`, `extend-type`, `defmulti`, `definterface`.
-- Lazy sequences (`lazy-seq`, `iterate`, `repeatedly`). All sequences are
-  materialized eagerly, so infinite sequences do not work.
-- Java/Dart interop beyond the small `dart:math` and string tables
-  (`Exception.`, `(.method obj)`, constructors, `definterface`).
-- Clojure Spec, `future`/`promise`, agents, refs/STM, `binding`, `with-open`,
-  `delay`, transients, `letfn`, `for` comprehensions.
+- `apply` with an infinite lazy seq as the last argument: arguments are
+  passed as a slice, so the seq is realized (the last lines of
+  `examples/collections.cljd` hang for this reason).
+- Macro bodies: `loop`/`recur`, `->`, `case`, and interop are not
+  supported in macro code. `.cljd` namespaces required by a program are not
+  linked (only their macros are loaded).
+- Interop beyond the table above, `set!` on fields, mutable `deftype`
+  fields, `extend` with a method map.
 - The ClojureDart Flutter DSL.
 
-Known limitations of the current runtime:
+Known limitations of the runtime:
 
-- Maps and sets are insertion-ordered vectors with linear lookup (O(n) per
-  access). Correct, but slow for large collections.
-- `try` bodies are Rust closures, so `recur` inside `try` does not compile.
-- Division of two integers returns an integer when exact, otherwise a float.
+- Single-threaded: futures, agents and refs run synchronously.
+- Sorted maps and sets are sorted when built; later `assoc`/`conj` append.
+- Regular expressions are a small backtracking subset (no groups or
+  alternation).
+- `try` and `binding` bodies are Rust closures; `recur` through them uses
+  a parked-argument handoff rather than a direct jump.
+- Division of two integers returns an integer when exact, otherwise a float
+  (`(/ 10 2)` is `5`; the Dart version printed `5.0`).
