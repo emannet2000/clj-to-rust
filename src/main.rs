@@ -5,6 +5,7 @@
 
 mod compiler;
 mod desugar;
+mod link;
 mod macros;
 mod reader;
 mod syntax;
@@ -213,6 +214,7 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
+    rt::quiet_clj_panics();
     if let Err(msg) = run() {
         eprintln!("cljd2rust: {}", msg);
         std::process::exit(1);

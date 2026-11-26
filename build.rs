@@ -44,7 +44,7 @@ fn main() {
     let mut runtime = src;
     runtime.push_str("\nmod rt { pub use super::*; }\n");
     runtime.push_str(&table);
-    for name in ["reader", "syntax", "desugar", "macros"] {
+    for name in ["reader", "syntax", "desugar", "link", "macros"] {
         let path = format!("src/{name}.rs");
         println!("cargo:rerun-if-changed={path}");
         let module = fs::read_to_string(path).expect("read compiler module");

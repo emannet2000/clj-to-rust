@@ -1,0 +1,16 @@
+(ns sorted)
+(defn main []
+  (let [m (sorted-map 3 :c 1 :a)]
+    (prn (assoc m 2 :b 0 :z 9 :n))
+    (prn (dissoc (assoc m 2 :b) 1) (sorted? m) (sorted? {}))
+    (prn (into m {5 :e -1 :m}))
+    (prn (keys (assoc m 2 :b)) (first (assoc m 0 :q)))
+    (prn (conj (sorted-set 5 1 3) 2 4 0) (disj (sorted-set 3 1 2) 2))
+    (prn (into (sorted-set) [9 3 7 3]))
+    (prn (conj (empty (sorted-set 2 1)) 5 4))
+    (prn (sorted-map-by > 1 :a 3 :c 2 :b))
+    (prn (assoc (sorted-map-by > 1 :a 3 :c) 2 :b))
+    (prn (conj (sorted-set-by (fn [a b] (compare (count a) (count b))) "ccc" "a") "bb"))
+    (prn (subseq (sorted-set 1 2 3 4 5) > 2) (rsubseq (sorted-set 1 2 3 4 5) < 4))
+    (prn (subseq (sorted-map 1 :a 2 :b 3 :c 4 :d) >= 2 < 4))
+    (prn (assoc (sorted-map "b" 1) "a" 2 "c" 3))))

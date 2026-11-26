@@ -1,0 +1,6 @@
+#error {:cause "root", :data {:r 2}, :via [{:type ExceptionInfo, :message "outer", :data {:k 1}} {:type ExceptionInfo, :message "root", :data {:r 2}}]}
+ExceptionInfo: outer {:k 1}
+#error {:cause "plain", :via [{:type Exception, :message "plain"}]}
+caught: Exception: plain
+["outer" {:k 1} "root"]
+"outer"

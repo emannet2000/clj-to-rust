@@ -178,6 +178,21 @@
                 (rd-form :fnlit [body] line)))
             (= d "{") (do (rd-bump! r) (rd-form :set (rd-read-seq r "}") line))
             (= d "_") (do (rd-bump! r) (rd-read r) (rd-read r))
+            (= d "\"")
+            (do
+              (rd-bump! r)
+              (let [raw (loop [out ""]
+                          (let [c2 (rd-bump! r)]
+                            (cond
+                              (nil? c2) (rd-err r "unterminated regex")
+                              (= c2 "\"") out
+                              (= c2 "\\")
+                              (let [e (rd-bump! r)]
+                                (if (nil? e)
+                                  (rd-err r "unterminated regex")
+                                  (recur (str out c2 e))))
+                              :else (recur (str out c2)))))]
+                (rd-form :list [(rd-form :sym "re-pattern" line) (rd-form :str raw line)] line)))
             :else (rd-err r "unsupported dispatch form '#'"))))
       (= c "\\")
       (do

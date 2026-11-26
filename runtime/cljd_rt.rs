@@ -54,6 +54,7 @@ pub enum ObjKind {
     Delay,
     // The unrealized tail of an `apply` argument list (see c_apply).
     Spread,
+    Regex,
 }
 
 // Records, deftypes, reify instances, exceptions and other tagged values.
@@ -345,11 +346,42 @@ pub struct PMap {
     index: HNode,
     slots: PVec<Option<(V, V)>>,
     count: usize,
+    // A sorted map keeps its slots in key order: None for an ordinary map,
+    // Some(Nil) for `compare`, or Some(f) for a comparator function.
+    order: Option<Rc<V>>,
+}
+
+// Compares with a sorted collection's ordering. A comparator may return a
+// number or, like a predicate such as `<`, a boolean.
+fn order_cmp(order: &V, a: &V, b: &V) -> Ordering {
+    match order {
+        V::Nil => compare(a, b),
+        f => match call(f, &[a.clone(), b.clone()]) {
+            V::Bool(true) => Ordering::Less,
+            V::Bool(false) => {
+                if truthy(&call(f, &[b.clone(), a.clone()])) { Ordering::Greater } else { Ordering::Equal }
+            }
+            n => num(&n).partial_cmp(&0.0).unwrap_or(Ordering::Equal),
+        },
+    }
 }
 
 impl PMap {
     pub fn new() -> Self {
-        PMap { index: HNode::Empty, slots: PVec::new(), count: 0 }
+        PMap { index: HNode::Empty, slots: PVec::new(), count: 0, order: None }
+    }
+
+    pub fn sorted(order: V) -> Self {
+        PMap { order: Some(Rc::new(order)), ..PMap::new() }
+    }
+
+    pub fn order(&self) -> Option<&V> {
+        self.order.as_deref()
+    }
+
+    // An empty map with the same ordering.
+    pub fn empty(&self) -> PMap {
+        PMap { order: self.order.clone(), ..PMap::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -379,20 +411,31 @@ impl PMap {
         self.slot_of(k).is_some()
     }
 
-    // A new key goes last; an existing key keeps its place and its key object.
+    // A new key goes last (or at its sorted place); an existing key keeps its
+    // place and its key object.
     pub fn assoc(&self, k: V, v: V) -> PMap {
         let h = hash_key(&k);
         match hfind(&self.index, h, 0, &k) {
             Some(i) => {
                 let key = self.slots.get(i).as_ref().map_or(k, |(k0, _)| k0.clone());
-                PMap { index: self.index.clone(), slots: self.slots.set(i, Some((key, v))), count: self.count }
+                PMap { slots: self.slots.set(i, Some((key, v))), index: self.index.clone(), ..self.clone() }
             }
             None => {
+                if let Some(order) = &self.order {
+                    let last = self.iter().last();
+                    if last.is_some_and(|(lk, _)| order_cmp(order, lk, &k) != Ordering::Less) {
+                        let mut pairs: Vec<(V, V)> = self.iter().cloned().collect();
+                        let at = pairs.partition_point(|(pk, _)| order_cmp(order, pk, &k) == Ordering::Less);
+                        pairs.insert(at, (k, v));
+                        return PMap::build(pairs, self.order.clone());
+                    }
+                }
                 let id = self.slots.len;
                 PMap {
                     index: hinsert(&self.index, h, 0, k.clone(), id),
                     slots: self.slots.push(Some((k, v))),
                     count: self.count + 1,
+                    order: self.order.clone(),
                 }
             }
         }
@@ -405,9 +448,10 @@ impl PMap {
             index: hremove(&self.index, h, 0, k),
             slots: self.slots.set(i, None),
             count: self.count - 1,
+            order: self.order.clone(),
         };
         if m.slots.len > 32 && m.count * 2 < m.slots.len {
-            return PMap::from_pairs(m.iter().cloned().collect());
+            return PMap::build(m.iter().cloned().collect(), m.order.clone());
         }
         m
     }
@@ -420,9 +464,24 @@ impl PMap {
         self.iter().map(|(k, _)| k)
     }
 
+    // Distinct keys already in their final order.
+    fn build(pairs: Vec<(V, V)>, order: Option<Rc<V>>) -> PMap {
+        let mut m = pairs.into_iter().fold(PMap::new(), |m, (k, v)| m.assoc(k, v));
+        m.order = order;
+        m
+    }
+
     // Later pairs win; a key keeps the position of its first occurrence.
     pub fn from_pairs(xs: Vec<(V, V)>) -> PMap {
         xs.into_iter().fold(PMap::new(), |m, (k, v)| m.assoc(k, v))
+    }
+
+    // A sorted map of the pairs (later pairs win).
+    pub fn sorted_from_pairs(order: V, xs: Vec<(V, V)>) -> PMap {
+        let m = PMap::from_pairs(xs);
+        let mut pairs: Vec<(V, V)> = m.iter().cloned().collect();
+        pairs.sort_by(|p, q| order_cmp(&order, &p.0, &q.0));
+        PMap::build(pairs, Some(Rc::new(order)))
     }
 }
 
@@ -465,6 +524,18 @@ impl PSet {
 
     pub fn from_vec(xs: Vec<V>) -> PSet {
         xs.into_iter().fold(PSet::new(), |s, x| s.conj(x))
+    }
+
+    pub fn sorted_from_vec(order: V, xs: Vec<V>) -> PSet {
+        PSet(PMap::sorted_from_pairs(order, xs.into_iter().map(|x| (x, V::Nil)).collect()))
+    }
+
+    pub fn empty(&self) -> PSet {
+        PSet(self.0.empty())
+    }
+
+    pub fn order(&self) -> Option<&V> {
+        self.0.order()
     }
 }
 
@@ -1105,10 +1176,32 @@ pub fn c_identity(a: &[V]) -> V {
 
 // ---- keywords and names ---------------------------------------------------
 
+// (keyword name) and (keyword ns name)
 pub fn c_keyword(a: &[V]) -> V {
+    if a.len() > 1 {
+        return match &a[0] {
+            V::Nil => c_keyword(&a[1..]),
+            ns => kw(&format!("{}/{}", disp(ns), disp(&a[1]))),
+        };
+    }
     match &a[0] {
         V::Str(x) | V::Sym(x) | V::Kw(x) => V::Kw(x.clone()),
+        V::Nil => V::Nil,
         _ => fail("keyword expects a string or symbol"),
+    }
+}
+
+// (symbol name) and (symbol ns name)
+pub fn c_symbol(a: &[V]) -> V {
+    if a.len() > 1 {
+        return match &a[0] {
+            V::Nil => c_symbol(&a[1..]),
+            ns => sym(&format!("{}/{}", disp(ns), disp(&a[1]))),
+        };
+    }
+    match &a[0] {
+        V::Str(x) | V::Sym(x) | V::Kw(x) => V::Sym(x.clone()),
+        _ => fail("symbol expects a string"),
     }
 }
 
@@ -1744,9 +1837,24 @@ pub fn str_includes_Q(a: &[V]) -> V {
     V::Bool(disp(&a[0]).contains(&disp(&a[1])))
 }
 
+// (str/split s re) and (str/split s re limit); a string separator is
+// matched literally.
 pub fn str_split(a: &[V]) -> V {
+    let text = disp(&a[0]);
+    let limit = a.get(2).map(|n| num(n) as usize).filter(|n| *n > 0);
+    if is_regex(&a[1]) {
+        return vecv(re_split(&text, &a[1], limit));
+    }
     let sep = disp(&a[1]);
-    listv(disp(&a[0]).split(sep.as_str()).map(s).collect())
+    let parts: Vec<V> = match limit {
+        Some(n) => text.splitn(n, sep.as_str()).map(s).collect(),
+        None => text.split(sep.as_str()).map(s).collect(),
+    };
+    vecv(parts)
+}
+
+pub fn str_split_lines(a: &[V]) -> V {
+    vecv(disp(&a[0]).lines().map(s).collect())
 }
 
 // ---- dart:math ------------------------------------------------------------
@@ -1781,8 +1889,8 @@ pub fn math_min(a: &[V]) -> V {
 pub fn c_empty(a: &[V]) -> V {
     match &a[0] {
         V::Vector(_) => vecv(Vec::new()),
-        V::Map(_) => V::Map(Rc::new(PMap::new())),
-        V::Set(_) => V::Set(Rc::new(PSet::new())),
+        V::Map(m) => V::Map(Rc::new(m.empty())),
+        V::Set(x) => V::Set(Rc::new(x.empty())),
         V::List(_) => listv(Vec::new()),
         V::Str(_) => s(""),
         _ => V::Nil,
@@ -2289,13 +2397,64 @@ pub fn c_parse_hex(a: &[V]) -> V {
     }
 }
 
+// (str/replace s match replacement): match is a string, char or regex;
+// with a regex, replacement is a string ($1 names a group) or a function of
+// the match.
 pub fn str_replace(a: &[V]) -> V {
-    match (&a[0], &a[1], &a[2]) {
-        (V::Str(s), V::Str(from), V::Str(to)) => {
-            V::Str(Rc::from(s.replace(from.as_ref(), to.as_ref())))
-        }
-        _ => a[0].clone(),
+    let text = disp(&a[0]);
+    if is_regex(&a[1]) {
+        return s(&re_replace(&text, &a[1], &a[2], false));
     }
+    s(&text.replace(disp(&a[1]).as_str(), disp(&a[2]).as_str()))
+}
+
+pub fn str_replace_first(a: &[V]) -> V {
+    let text = disp(&a[0]);
+    if is_regex(&a[1]) {
+        return s(&re_replace(&text, &a[1], &a[2], true));
+    }
+    s(&text.replacen(disp(&a[1]).as_str(), disp(&a[2]).as_str(), 1))
+}
+
+pub fn str_capitalize(a: &[V]) -> V {
+    let t = disp(&a[0]);
+    let mut cs = t.chars();
+    match cs.next() {
+        Some(c) => s(&(c.to_uppercase().collect::<String>() + &cs.as_str().to_lowercase())),
+        None => s(""),
+    }
+}
+
+pub fn str_reverse(a: &[V]) -> V {
+    s(&disp(&a[0]).chars().rev().collect::<String>())
+}
+
+pub fn str_triml(a: &[V]) -> V {
+    s(disp(&a[0]).trim_start())
+}
+
+pub fn str_trimr(a: &[V]) -> V {
+    s(disp(&a[0]).trim_end())
+}
+
+pub fn str_trim_newline(a: &[V]) -> V {
+    s(disp(&a[0]).trim_end_matches(['\n', '\r']))
+}
+
+fn char_index(t: &str, byte: Option<usize>) -> V {
+    byte.map_or(V::Nil, |b| V::Int(t[..b].chars().count() as i64))
+}
+
+pub fn str_index_of(a: &[V]) -> V {
+    let t = disp(&a[0]);
+    let from = a.get(2).map_or(0, |n| num(n) as usize);
+    let off: usize = t.chars().take(from).map(char::len_utf8).sum();
+    char_index(&t, t[off..].find(disp(&a[1]).as_str()).map(|b| b + off))
+}
+
+pub fn str_last_index_of(a: &[V]) -> V {
+    let t = disp(&a[0]);
+    char_index(&t, t.rfind(disp(&a[1]).as_str()))
 }
 
 // ---- entry point helpers --------------------------------------------------
@@ -2308,16 +2467,21 @@ pub fn run_repl_main(body: fn()) {
     cljd_run_main(body, true);
 }
 
-fn cljd_run_main(body: fn(), repl: bool) {
+// Thrown Clojure values unwind as panics; only real panics are reported.
+pub fn quiet_clj_panics() {
     panic::set_hook(Box::new(|info| {
         if info.payload().downcast_ref::<CljThrow>().is_none() {
             eprintln!("{}", info);
         }
     }));
+}
+
+fn cljd_run_main(body: fn(), repl: bool) {
+    quiet_clj_panics();
     if let Err(p) = panic::catch_unwind(AssertUnwindSafe(body)) {
         if p.is::<CljThrow>() {
             let _ = std::io::stdout().flush();
-            eprintln!("Uncaught exception: {}", pr(&take_ex(), true));
+            eprintln!("Uncaught exception: {}", disp(&take_ex()));
             if repl && std::env::var_os("CLJD2RUST_REPL_REDEFINE").is_none() {
                 cljd_commit_repl_state();
             }
@@ -3290,6 +3454,39 @@ fn with_fields(o: &Obj, fields: Vec<(V, V)>) -> V {
     }))
 }
 
+// An exception as Clojure prints it, without the JVM stack trace:
+// #error {:cause "root message", :data {..}, :via [{:type T, :message m, :data d} ..]}
+fn pr_error(o: &Obj) -> String {
+    let field = |e: &Obj, name: &str| -> Option<String> {
+        let v = obj_field(e, name);
+        if matches!(v, V::Nil) { None } else { Some(pr(&v, true)) }
+    };
+    let mut via = Vec::new();
+    let mut cur: Option<Rc<Obj>> = None;
+    let mut root_msg;
+    let mut root_data;
+    loop {
+        let e: &Obj = cur.as_deref().unwrap_or(o);
+        let mut entry = vec![format!(":type {}", e.class), format!(":message {}", field(e, "message").unwrap_or("nil".into()))];
+        if let Some(d) = field(e, "data") {
+            entry.push(format!(":data {}", d));
+        }
+        via.push(format!("{{{}}}", entry.join(", ")));
+        root_msg = field(e, "message");
+        root_data = field(e, "data");
+        match obj_field(e, "cause") {
+            V::Obj(c) if c.kind == ObjKind::Exception => cur = Some(c),
+            _ => break,
+        }
+    }
+    let mut parts = vec![format!(":cause {}", root_msg.unwrap_or("nil".into()))];
+    if let Some(d) = root_data {
+        parts.push(format!(":data {}", d));
+    }
+    parts.push(format!(":via [{}]", via.join(" ")));
+    format!("#error {{{}}}", parts.join(", "))
+}
+
 fn pr_obj(o: &Obj, readably: bool) -> String {
     match o.kind {
         ObjKind::Record => {
@@ -3300,15 +3497,24 @@ fn pr_obj(o: &Obj, readably: bool) -> String {
                 .collect();
             format!("#{}{{{}}}", o.class, parts.join(", "))
         }
+        ObjKind::Exception if readably => pr_error(o),
         ObjKind::Exception => {
             let msg = obj_field(o, "message");
-            if matches!(msg, V::Nil) {
-                o.class.to_string()
-            } else {
-                format!("{}: {}", o.class, disp(&msg))
+            let data = obj_field(o, "data");
+            let mut out = o.class.to_string();
+            if !matches!(msg, V::Nil) {
+                out = format!("{}: {}", out, disp(&msg));
             }
+            if !matches!(data, V::Nil) {
+                out = format!("{} {}", out, pr(&data, true));
+            }
+            out
         }
         ObjKind::Reduced => format!("#reduced[{}]", pr(&obj_field(o, "val"), readably)),
+        ObjKind::Regex => {
+            let src = disp(&obj_field(o, "source"));
+            if readably { format!("#\"{}\"", src) } else { src }
+        }
         _ => format!("#object[{}]", o.class),
     }
 }
@@ -4115,20 +4321,71 @@ pub fn c_run_B(a: &[V]) -> V {
     V::Nil
 }
 
-// Sorted maps and sets are sorted when built (later assoc/conj append).
+// Sorted maps and sets stay sorted under assoc, conj, dissoc and disj.
+fn sorted_map_of(order: V, kvs: &[V]) -> V {
+    let pairs: Vec<(V, V)> = kvs.chunks(2).map(|c| (c[0].clone(), c.get(1).cloned().unwrap_or(V::Nil))).collect();
+    V::Map(Rc::new(PMap::sorted_from_pairs(order, pairs)))
+}
+
 pub fn c_sorted_map(a: &[V]) -> V {
-    let mut pairs: Vec<(V, V)> = match mapv(a.to_vec()) {
-        V::Map(m) => m.iter().cloned().collect(),
-        _ => Vec::new(),
-    };
-    pairs.sort_by(|p, q| compare(&p.0, &q.0));
-    map_from_pairs(pairs)
+    sorted_map_of(V::Nil, a)
+}
+
+pub fn c_sorted_map_by(a: &[V]) -> V {
+    sorted_map_of(a[0].clone(), &a[1..])
 }
 
 pub fn c_sorted_set(a: &[V]) -> V {
-    let mut xs = items(&setv(a.to_vec()));
-    xs.sort_by(compare);
-    set_from_vec(xs)
+    V::Set(Rc::new(PSet::sorted_from_vec(V::Nil, a.to_vec())))
+}
+
+pub fn c_sorted_set_by(a: &[V]) -> V {
+    V::Set(Rc::new(PSet::sorted_from_vec(a[0].clone(), a[1..].to_vec())))
+}
+
+pub fn c_sorted_Q(a: &[V]) -> V {
+    V::Bool(match &a[0] {
+        V::Map(m) => m.order().is_some(),
+        V::Set(x) => x.order().is_some(),
+        _ => false,
+    })
+}
+
+// (subseq sc test key) and (subseq sc start-test start end-test end), where
+// the tests are <, <=, > and >=.
+fn sub_range(a: &[V], reverse: bool) -> V {
+    let (order, entries): (V, Vec<V>) = match &a[0] {
+        V::Map(m) => (m.order().cloned().unwrap_or(V::Nil), m.iter().map(|(k, v)| vecv(vec![k.clone(), v.clone()])).collect()),
+        V::Set(x) => (x.order().cloned().unwrap_or(V::Nil), x.iter().cloned().collect()),
+        _ => fail("subseq expects a sorted collection"),
+    };
+    let key_of = |e: &V| match (&a[0], e) {
+        (V::Map(_), V::Vector(kv)) => kv[0].clone(),
+        _ => e.clone(),
+    };
+    let tests: Vec<(V, V)> = a[1..].chunks(2).map(|c| (c[0].clone(), c[1].clone())).collect();
+    let mut out: Vec<V> = entries
+        .into_iter()
+        .filter(|e| {
+            let k = key_of(e);
+            tests.iter().all(|(t, bound)| {
+                let o = order_cmp(&order, &k, bound) as i64;
+                truthy(&call(t, &[V::Int(o), V::Int(0)]))
+            })
+        })
+        .collect();
+    if reverse {
+        out.reverse();
+    }
+    if out.is_empty() { V::Nil } else { listv(out) }
+}
+
+pub fn c_subseq(a: &[V]) -> V {
+    sub_range(a, false)
+}
+
+pub fn c_rsubseq(a: &[V]) -> V {
+    sub_range(a, true)
 }
 
 pub fn c_reversible_Q(a: &[V]) -> V {
@@ -4330,169 +4587,538 @@ pub fn c_alength(a: &[V]) -> V {
     }
 }
 
-pub fn c_re_pattern(a: &[V]) -> V {
-    a[0].clone()
-}
+// ---- regular expressions ----------------------------------------------------
+// A backtracking engine for the common Java/Dart regex syntax: literals,
+// escapes (\d \w \s \b and their negations, \n \t \r, \1 back references),
+// classes [a-z] [^...], `.`, anchors ^ $, groups (...) (?:...), alternation
+// a|b, the quantifiers * + ? {n} {n,} {n,m} with lazy forms (*? and so on),
+// and a leading (?i) for case-insensitive matching. A pattern is a Regex
+// object; its parsed form is cached by source text.
 
-// Regular expressions support literals, classes (\d \w \s [..] .), and the
-// quantifiers * + ? on single atoms, matched by backtracking.
-#[derive(Clone)]
-enum ReAtom {
-    Lit(char),
+enum Re {
+    Char(char),
     Any,
     Class(Vec<(char, char)>, bool),
+    Start,
+    End,
+    WordBoundary(bool),
+    Group(Box<Re>, Option<usize>),
+    Alt(Vec<Re>),
+    Cat(Vec<Re>),
+    Rep(Box<Re>, usize, usize, bool),
+    BackRef(usize),
 }
 
-fn re_parse(p: &str) -> Vec<(ReAtom, char)> {
-    let cs: Vec<char> = p.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let class_of = |c: char| -> ReAtom {
-        match c {
-            'd' => ReAtom::Class(vec![('0', '9')], false),
-            'D' => ReAtom::Class(vec![('0', '9')], true),
-            'w' => ReAtom::Class(vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')], false),
-            'W' => ReAtom::Class(vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')], true),
-            's' => ReAtom::Class(vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')], false),
-            'S' => ReAtom::Class(vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')], true),
-            'n' => ReAtom::Lit('\n'),
-            't' => ReAtom::Lit('\t'),
-            other => ReAtom::Lit(other),
+pub struct Regex {
+    re: Re,
+    groups: usize,
+    icase: bool,
+}
+
+type Caps = Vec<Option<(usize, usize)>>;
+
+struct ReParser<'a> {
+    cs: &'a [char],
+    i: usize,
+    groups: usize,
+}
+
+const DIGITS: &[(char, char)] = &[('0', '9')];
+const WORD: &[(char, char)] = &[('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')];
+const SPACE: &[(char, char)] = &[(' ', ' '), ('\t', '\r')];
+
+impl<'a> ReParser<'a> {
+    fn peek(&self) -> Option<char> {
+        self.cs.get(self.i).copied()
+    }
+
+    fn alt(&mut self) -> Re {
+        let mut alts = vec![self.cat()];
+        while self.peek() == Some('|') {
+            self.i += 1;
+            alts.push(self.cat());
         }
-    };
-    while i < cs.len() {
-        let atom = match cs[i] {
-            '\\' if i + 1 < cs.len() => {
-                i += 1;
-                class_of(cs[i])
+        if alts.len() == 1 { alts.pop().unwrap() } else { Re::Alt(alts) }
+    }
+
+    fn cat(&mut self) -> Re {
+        let mut items = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' {
+                break;
             }
-            '.' => ReAtom::Any,
-            '[' => {
-                let mut j = i + 1;
-                let neg = cs.get(j) == Some(&'^');
-                if neg {
-                    j += 1;
+            let atom = self.atom();
+            items.push(self.quantified(atom));
+        }
+        Re::Cat(items)
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        let start = self.i;
+        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+            self.i += 1;
+        }
+        self.cs[start..self.i].iter().collect::<String>().parse().ok()
+    }
+
+    fn quantified(&mut self, atom: Re) -> Re {
+        let (min, max) = match self.peek() {
+            Some('*') => (0, usize::MAX),
+            Some('+') => (1, usize::MAX),
+            Some('?') => (0, 1),
+            Some('{') => {
+                let save = self.i;
+                self.i += 1;
+                let Some(min) = self.number() else {
+                    self.i = save;
+                    return atom;
+                };
+                let max = if self.peek() == Some(',') {
+                    self.i += 1;
+                    self.number().unwrap_or(usize::MAX)
+                } else {
+                    min
+                };
+                if self.peek() != Some('}') {
+                    self.i = save;
+                    return atom;
                 }
-                let mut ranges = Vec::new();
-                while j < cs.len() && cs[j] != ']' {
-                    let c = if cs[j] == '\\' && j + 1 < cs.len() {
-                        j += 1;
-                        if let ReAtom::Class(rs, false) = class_of(cs[j]) {
-                            ranges.extend(rs);
-                            j += 1;
-                            continue;
-                        }
-                        cs[j]
-                    } else {
-                        cs[j]
-                    };
-                    if j + 2 < cs.len() && cs[j + 1] == '-' && cs[j + 2] != ']' {
-                        ranges.push((c, cs[j + 2]));
-                        j += 3;
-                    } else {
-                        ranges.push((c, c));
-                        j += 1;
+                (min, max)
+            }
+            _ => return atom,
+        };
+        self.i += 1;
+        let greedy = if self.peek() == Some('?') {
+            self.i += 1;
+            false
+        } else {
+            if self.peek() == Some('+') {
+                self.i += 1; // possessive: treated as greedy
+            }
+            true
+        };
+        Re::Rep(Box::new(atom), min, max, greedy)
+    }
+
+    fn escape(&mut self, in_class: bool) -> Result<Re, char> {
+        let c = self.peek().unwrap_or('\\');
+        self.i += 1;
+        Ok(match c {
+            'd' => Re::Class(DIGITS.to_vec(), false),
+            'D' => Re::Class(DIGITS.to_vec(), true),
+            'w' => Re::Class(WORD.to_vec(), false),
+            'W' => Re::Class(WORD.to_vec(), true),
+            's' => Re::Class(SPACE.to_vec(), false),
+            'S' => Re::Class(SPACE.to_vec(), true),
+            'b' if !in_class => Re::WordBoundary(true),
+            'B' if !in_class => Re::WordBoundary(false),
+            'A' if !in_class => Re::Start,
+            'z' | 'Z' if !in_class => Re::End,
+            '1'..='9' if !in_class => Re::BackRef(c as usize - '0' as usize),
+            'n' => return Err('\n'),
+            't' => return Err('\t'),
+            'r' => return Err('\r'),
+            'f' => return Err('\x0c'),
+            '0' => return Err('\0'),
+            'u' => {
+                let hex: String = self.cs[self.i..(self.i + 4).min(self.cs.len())].iter().collect();
+                self.i += hex.len();
+                return Err(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('?'));
+            }
+            other => return Err(other),
+        })
+    }
+
+    fn class(&mut self) -> Re {
+        let neg = self.peek() == Some('^');
+        if neg {
+            self.i += 1;
+        }
+        let mut ranges = Vec::new();
+        let mut first = true;
+        while let Some(c) = self.peek() {
+            if c == ']' && !first {
+                self.i += 1;
+                break;
+            }
+            first = false;
+            self.i += 1;
+            let lo = if c == '\\' {
+                match self.escape(true) {
+                    Ok(Re::Class(rs, false)) => {
+                        ranges.extend(rs);
+                        continue;
                     }
+                    Ok(Re::Class(rs, true)) => {
+                        // A negated class inside brackets: add its complement.
+                        let mut prev = '\0';
+                        let mut sorted = rs.clone();
+                        sorted.sort();
+                        for (a, b) in sorted {
+                            if a > prev {
+                                ranges.push((prev, char::from_u32(a as u32 - 1).unwrap_or(prev)));
+                            }
+                            prev = char::from_u32(b as u32 + 1).unwrap_or(b);
+                        }
+                        ranges.push((prev, char::MAX));
+                        continue;
+                    }
+                    Ok(_) => continue,
+                    Err(ch) => ch,
                 }
-                i = j;
-                ReAtom::Class(ranges, neg)
-            }
-            c => ReAtom::Lit(c),
-        };
-        i += 1;
-        let q = match cs.get(i) {
-            Some(&c) if c == '*' || c == '+' || c == '?' => {
-                i += 1;
-                c
-            }
-            _ => ' ',
-        };
-        out.push((atom, q));
-    }
-    out
-}
-
-fn re_atom_matches(a: &ReAtom, c: char) -> bool {
-    match a {
-        ReAtom::Lit(x) => *x == c,
-        ReAtom::Any => c != '\n',
-        ReAtom::Class(rs, neg) => rs.iter().any(|(lo, hi)| *lo <= c && c <= *hi) != *neg,
-    }
-}
-
-fn re_match_here(re: &[(ReAtom, char)], s: &[char], i: usize) -> Option<usize> {
-    let Some(((atom, q), rest)) = re.split_first() else { return Some(i) };
-    match q {
-        '*' | '+' => {
-            let mut j = i;
-            while j < s.len() && re_atom_matches(atom, s[j]) {
-                j += 1;
-            }
-            let min = if *q == '+' { i + 1 } else { i };
-            loop {
-                if j < min {
-                    return None;
-                }
-                if let Some(e) = re_match_here(rest, s, j) {
-                    return Some(e);
-                }
-                if j == 0 {
-                    return None;
-                }
-                j -= 1;
-            }
-        }
-        '?' => {
-            if i < s.len() && re_atom_matches(atom, s[i]) {
-                if let Some(e) = re_match_here(rest, s, i + 1) {
-                    return Some(e);
-                }
-            }
-            re_match_here(rest, s, i)
-        }
-        _ => {
-            if i < s.len() && re_atom_matches(atom, s[i]) {
-                re_match_here(rest, s, i + 1)
             } else {
-                None
+                c
+            };
+            if self.peek() == Some('-') && self.cs.get(self.i + 1).is_some_and(|&n| n != ']') {
+                self.i += 1;
+                let mut hi = self.peek().unwrap();
+                self.i += 1;
+                if hi == '\\' {
+                    hi = match self.escape(true) {
+                        Err(ch) => ch,
+                        Ok(_) => hi,
+                    };
+                }
+                ranges.push((lo, hi));
+            } else {
+                ranges.push((lo, lo));
             }
+        }
+        Re::Class(ranges, neg)
+    }
+
+    fn atom(&mut self) -> Re {
+        let c = self.peek().unwrap();
+        self.i += 1;
+        match c {
+            '.' => Re::Any,
+            '^' => Re::Start,
+            '$' => Re::End,
+            '[' => self.class(),
+            '\\' => match self.escape(false) {
+                Ok(re) => re,
+                Err(ch) => Re::Char(ch),
+            },
+            '(' => {
+                let index = if self.peek() == Some('?') {
+                    // (?:...) and lookalikes are non-capturing groups.
+                    self.i += 1;
+                    while matches!(self.peek(), Some(c) if c != ':' && c != ')') {
+                        self.i += 1;
+                    }
+                    if self.peek() == Some(':') {
+                        self.i += 1;
+                    }
+                    None
+                } else {
+                    self.groups += 1;
+                    Some(self.groups)
+                };
+                let inner = self.alt();
+                if self.peek() == Some(')') {
+                    self.i += 1;
+                }
+                Re::Group(Box::new(inner), index)
+            }
+            other => Re::Char(other),
         }
     }
 }
 
-fn re_find_all(pattern: &str, text: &str) -> Vec<String> {
-    let re = re_parse(pattern);
-    let cs: Vec<char> = text.chars().collect();
+fn re_compile(src: &str) -> Rc<Regex> {
+    thread_local! {
+        static CACHE: RefCell<std::collections::HashMap<String, Rc<Regex>>> = RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(r) = CACHE.with(|c| c.borrow().get(src).cloned()) {
+        return r;
+    }
+    let cs: Vec<char> = src.chars().collect();
+    let (icase, start) = if src.starts_with("(?i)") { (true, 4) } else { (false, 0) };
+    let mut p = ReParser { cs: &cs, i: start, groups: 0 };
+    let mut re = p.alt();
+    while p.i < cs.len() {
+        // An unmatched ')' is taken literally.
+        p.i += 1;
+        let rest = p.alt();
+        re = Re::Cat(vec![re, Re::Char(')'), rest]);
+    }
+    let r = Rc::new(Regex { re, groups: p.groups, icase });
+    CACHE.with(|c| c.borrow_mut().insert(src.to_string(), r.clone()));
+    r
+}
+
+fn re_char_eq(a: char, b: char, icase: bool) -> bool {
+    a == b || (icase && a.to_lowercase().eq(b.to_lowercase()))
+}
+
+fn re_in_class(rs: &[(char, char)], neg: bool, c: char, icase: bool) -> bool {
+    let hit = |c: char| rs.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
+    let found = hit(c) || (icase && (c.to_lowercase().any(hit) || c.to_uppercase().any(hit)));
+    found != neg
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+// Matches `re` at s[i..], calling `k` with each possible end position until
+// it returns true.
+fn re_m(re: &Re, s: &[char], i: usize, caps: &mut Caps, ic: bool, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
+    match re {
+        Re::Char(c) => i < s.len() && re_char_eq(s[i], *c, ic) && k(i + 1, caps),
+        Re::Any => i < s.len() && s[i] != '\n' && k(i + 1, caps),
+        Re::Class(rs, neg) => i < s.len() && re_in_class(rs, *neg, s[i], ic) && k(i + 1, caps),
+        Re::Start => i == 0 && k(i, caps),
+        Re::End => i == s.len() && k(i, caps),
+        Re::WordBoundary(want) => {
+            let before = i > 0 && is_word(s[i - 1]);
+            let after = i < s.len() && is_word(s[i]);
+            (before != after) == *want && k(i, caps)
+        }
+        Re::BackRef(n) => match caps.get(*n).copied().flatten() {
+            Some((a, b)) => {
+                let len = b - a;
+                i + len <= s.len() && (0..len).all(|j| re_char_eq(s[i + j], s[a + j], ic)) && k(i + len, caps)
+            }
+            None => k(i, caps),
+        },
+        Re::Group(inner, None) => re_m(inner, s, i, caps, ic, k),
+        Re::Group(inner, Some(n)) => {
+            let n = *n;
+            let old = caps[n];
+            let ok = re_m(inner, s, i, caps, ic, &mut |j, caps: &mut Caps| {
+                let prev = caps[n];
+                caps[n] = Some((i, j));
+                if k(j, caps) {
+                    return true;
+                }
+                caps[n] = prev;
+                false
+            });
+            if !ok {
+                caps[n] = old;
+            }
+            ok
+        }
+        Re::Alt(alts) => alts.iter().any(|a| re_m(a, s, i, caps, ic, k)),
+        Re::Cat(items) => re_cat(items, s, i, caps, ic, k),
+        Re::Rep(inner, min, max, greedy) => re_rep(inner, *min, *max, *greedy, 0, s, i, caps, ic, k),
+    }
+}
+
+fn re_cat(items: &[Re], s: &[char], i: usize, caps: &mut Caps, ic: bool, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
+    match items.split_first() {
+        None => k(i, caps),
+        Some((first, rest)) => re_m(first, s, i, caps, ic, &mut |j, caps: &mut Caps| re_cat(rest, s, j, caps, ic, k)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn re_rep(
+    inner: &Re,
+    min: usize,
+    max: usize,
+    greedy: bool,
+    count: usize,
+    s: &[char],
+    i: usize,
+    caps: &mut Caps,
+    ic: bool,
+    k: &mut dyn FnMut(usize, &mut Caps) -> bool,
+) -> bool {
+    let more = |caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool| {
+        count < max
+            && re_m(inner, s, i, caps, ic, &mut |j, caps: &mut Caps| {
+                // An empty iteration past the minimum would loop forever.
+                (j != i || count < min) && re_rep(inner, min, max, greedy, count + 1, s, j, caps, ic, k)
+            })
+    };
+    if greedy {
+        more(caps, k) || (count >= min && k(i, caps))
+    } else {
+        (count >= min && k(i, caps)) || more(caps, k)
+    }
+}
+
+// The first match at or after `from`: the capture spans, group 0 first.
+fn re_exec(r: &Regex, s: &[char], from: usize) -> Option<Caps> {
+    for start in from..=s.len() {
+        let mut caps: Caps = vec![None; r.groups + 1];
+        let mut end = None;
+        if re_m(&r.re, s, start, &mut caps, r.icase, &mut |j, _| {
+            end = Some(j);
+            true
+        }) {
+            caps[0] = Some((start, end.unwrap()));
+            return Some(caps);
+        }
+    }
+    None
+}
+
+fn re_full(r: &Regex, s: &[char]) -> Option<Caps> {
+    let mut caps: Caps = vec![None; r.groups + 1];
+    let n = s.len();
+    if re_m(&r.re, s, 0, &mut caps, r.icase, &mut |j, _| j == n) {
+        caps[0] = Some((0, n));
+        Some(caps)
+    } else {
+        None
+    }
+}
+
+// A match as Clojure returns it: the matched text, or a vector of the text
+// and each group (nil when a group took no part).
+fn re_result(r: &Regex, s: &[char], caps: &Caps) -> V {
+    let text = |c: &Option<(usize, usize)>| match c {
+        Some((a, b)) => V::Str(Rc::from(s[*a..*b].iter().collect::<String>())),
+        None => V::Nil,
+    };
+    if r.groups == 0 {
+        text(&caps[0])
+    } else {
+        vecv(caps.iter().map(text).collect())
+    }
+}
+
+fn re_all(r: &Regex, s: &[char]) -> Vec<Caps> {
     let mut out = Vec::new();
     let mut i = 0;
-    while i <= cs.len() {
-        match re_match_here(&re, &cs, i) {
-            Some(e) => {
-                out.push(cs[i..e].iter().collect());
-                i = if e > i { e } else { i + 1 };
-            }
-            None => i += 1,
-        }
+    while i <= s.len() {
+        let Some(caps) = re_exec(r, s, i) else { break };
+        let (a, b) = caps[0].unwrap();
+        i = if b > a { b } else { b + 1 };
+        out.push(caps);
     }
     out
+}
+
+fn regex_of(v: &V) -> Rc<Regex> {
+    re_compile(&regex_source(v))
+}
+
+fn regex_source(v: &V) -> String {
+    match v {
+        V::Obj(o) if o.kind == ObjKind::Regex => disp(&obj_field(o, "source")),
+        other => disp(other),
+    }
+}
+
+fn is_regex(v: &V) -> bool {
+    matches!(v, V::Obj(o) if o.kind == ObjKind::Regex)
+}
+
+pub fn c_re_pattern(a: &[V]) -> V {
+    if is_regex(&a[0]) {
+        return a[0].clone();
+    }
+    obj(ObjKind::Regex, "java.util.regex.Pattern", vec![(kw("source"), s(&disp(&a[0])))], Vec::new(), Vec::new())
+}
+
+pub fn c_regexp_Q(a: &[V]) -> V {
+    V::Bool(is_regex(&a[0]))
+}
+
+pub fn c_re_quote_replacement(a: &[V]) -> V {
+    s(&disp(&a[0]).replace('\\', "\\\\").replace('$', "\\$"))
 }
 
 pub fn c_re_seq(a: &[V]) -> V {
-    let ms = re_find_all(&disp(&a[0]), &disp(&a[1]));
-    if ms.is_empty() { V::Nil } else { listv(ms.iter().map(|m| s(m)).collect()) }
+    let r = regex_of(&a[0]);
+    let cs: Vec<char> = disp(&a[1]).chars().collect();
+    let ms: Vec<V> = re_all(&r, &cs).iter().map(|c| re_result(&r, &cs, c)).collect();
+    if ms.is_empty() { V::Nil } else { listv(ms) }
 }
 
 pub fn c_re_find(a: &[V]) -> V {
-    re_find_all(&disp(&a[0]), &disp(&a[1])).first().map_or(V::Nil, |m| s(m))
+    let r = regex_of(&a[0]);
+    let cs: Vec<char> = disp(&a[1]).chars().collect();
+    re_exec(&r, &cs, 0).map_or(V::Nil, |c| re_result(&r, &cs, &c))
 }
 
 pub fn c_re_matches(a: &[V]) -> V {
-    let re = re_parse(&disp(&a[0]));
+    let r = regex_of(&a[0]);
     let cs: Vec<char> = disp(&a[1]).chars().collect();
-    match re_match_here(&re, &cs, 0) {
-        Some(e) if e == cs.len() => a[1].clone(),
-        _ => V::Nil,
+    re_full(&r, &cs).map_or(V::Nil, |c| re_result(&r, &cs, &c))
+}
+
+// The replacement for one match: a function of the match, or a string where
+// $n names a group and \x stands for x.
+fn re_replacement(r: &Regex, cs: &[char], caps: &Caps, rep: &V) -> String {
+    if let V::Fn(_) = rep {
+        return disp(&call(rep, &[re_result(r, cs, caps)]));
     }
+    let tpl: Vec<char> = disp(rep).chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < tpl.len() {
+        match tpl[i] {
+            '\\' if i + 1 < tpl.len() => {
+                out.push(tpl[i + 1]);
+                i += 2;
+            }
+            '$' if i + 1 < tpl.len() && tpl[i + 1].is_ascii_digit() => {
+                let n = tpl[i + 1] as usize - '0' as usize;
+                if let Some(Some((a, b))) = caps.get(n) {
+                    out.extend(&cs[*a..*b]);
+                }
+                i += 2;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn re_replace(text: &str, pattern: &V, rep: &V, first_only: bool) -> String {
+    let r = regex_of(pattern);
+    let cs: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut last = 0;
+    let mut all = re_all(&r, &cs);
+    if first_only {
+        all.truncate(1);
+    }
+    for caps in &all {
+        let (a, b) = caps[0].unwrap();
+        out.extend(&cs[last..a]);
+        out.push_str(&re_replacement(&r, &cs, caps, rep));
+        last = b;
+    }
+    out.extend(&cs[last..]);
+    out
+}
+
+fn re_split(text: &str, pattern: &V, limit: Option<usize>) -> Vec<V> {
+    let r = regex_of(pattern);
+    let cs: Vec<char> = text.chars().collect();
+    let mut parts = Vec::new();
+    let mut last = 0;
+    for caps in re_all(&r, &cs) {
+        if limit.is_some_and(|n| parts.len() + 1 >= n) {
+            break;
+        }
+        let (a, b) = caps[0].unwrap();
+        if b == 0 {
+            continue; // an empty match at the start splits nothing
+        }
+        if a == b && a >= cs.len() {
+            break;
+        }
+        parts.push(s(&cs[last..a].iter().collect::<String>()));
+        last = b;
+    }
+    parts.push(s(&cs[last..].iter().collect::<String>()));
+    if limit.is_none() {
+        // Like Java, drop trailing empty strings.
+        while parts.len() > 1 && matches!(parts.last(), Some(V::Str(x)) if x.is_empty()) {
+            parts.pop();
+        }
+    }
+    parts
 }
 
 pub fn c_namespace_munge(a: &[V]) -> V {

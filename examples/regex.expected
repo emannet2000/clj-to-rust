@@ -1,0 +1,19 @@
+["555-1234" "555" "1234"]
+"42"
+["abac" "a"]
+nil
+(["a1" "a" "1"] ["b" "b" nil] ["c3" "c" "3"])
+"HeLLo"
+["  key =  some value  " "key" "some value"]
+"xxx" nil
+"cat"
+["cc" "c"]
+["a" "b" "" "c"]
+["a" "b" "c"]
+["a" "b" "c"]
+"15/01/2024"
+"hellO wOrld"
+"baa"
+#"a+b" "a+b" true
+"def" "me@x.org"
+"ababab" "aXb"

@@ -11,8 +11,10 @@
 //! or in a required .clj namespace, gensym, and core functions.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::link;
 
 use crate::reader::{Form, K};
 use crate::rt::{self, V};
@@ -184,7 +186,7 @@ pub fn eval(f: &Form, env: &Env) -> R<V> {
             Err(format!("line {}: unquote outside syntax-quote", f.line))
         }
         K::FnLit(body) => eval(&crate::syntax::fn_literal_form(f, body), env),
-        K::Deref(_) => Err(format!("line {}: deref is not supported in macro code", f.line)),
+        K::Deref(x) => Ok(rt::c_deref(&[eval(x, env)?])),
         K::List(xs) => eval_list(f, xs, env),
         _ => Err(format!("line {}: unsupported form in macro code", f.line)),
     }
@@ -262,7 +264,132 @@ fn eval_list(f: &Form, xs: &[Form], env: &Env) -> R<V> {
                     }
                     return Ok(V::Nil);
                 }
+                "if-not" => {
+                    let test = eval(&args[0], env)?;
+                    let branch = if rt::truthy(&test) { args.get(2) } else { args.get(1) };
+                    return branch.map_or(Ok(V::Nil), |b| eval(b, env));
+                }
+                "when-not" => {
+                    let test = eval(&args[0], env)?;
+                    return if rt::truthy(&test) { Ok(V::Nil) } else { do_forms(&args[1..], env) };
+                }
+                "if-let" | "when-let" | "if-some" | "when-some" => {
+                    let Some(K::Vector(bs)) = args.first().map(|x| &x.k) else {
+                        return Err(format!("line {}: {} needs a binding vector", f.line, name));
+                    };
+                    if bs.len() != 2 {
+                        return Err(format!("line {}: {} takes one binding", f.line, name));
+                    }
+                    let v = eval(&bs[1], env)?;
+                    let ok = if name.ends_with("some") { !matches!(v, V::Nil) } else { rt::truthy(&v) };
+                    let is_if = name.starts_with("if");
+                    if ok {
+                        let mut e2 = env.clone();
+                        bind(&bs[0], v, &mut e2)?;
+                        return if is_if { args.get(1).map_or(Ok(V::Nil), |b| eval(b, &e2)) } else { do_forms(&args[1..], &e2) };
+                    }
+                    return if is_if { args.get(2).map_or(Ok(V::Nil), |b| eval(b, env)) } else { Ok(V::Nil) };
+                }
+                "loop" => {
+                    let Some(K::Vector(bs)) = args.first().map(|x| &x.k) else {
+                        return Err(format!("line {}: loop needs a binding vector", f.line));
+                    };
+                    let mut e2 = env.clone();
+                    let mut pats = Vec::new();
+                    for pair in bs.chunks(2) {
+                        let v = eval(&pair[1], &e2)?;
+                        bind(&pair[0], v, &mut e2)?;
+                        pats.push(pair[0].clone());
+                    }
+                    let base = env.clone();
+                    let mut cur = e2;
+                    loop {
+                        match do_forms(&args[1..], &cur) {
+                            Err(m) if m == RECUR => {
+                                let vals = take_recur();
+                                if vals.len() != pats.len() {
+                                    return Err(format!("line {}: recur expects {} arguments", f.line, pats.len()));
+                                }
+                                cur = base.clone();
+                                for (p, v) in pats.iter().zip(vals) {
+                                    bind(p, v, &mut cur)?;
+                                }
+                            }
+                            other => return other,
+                        }
+                    }
+                }
+                "recur" => {
+                    let vals = eval_all(args, env)?;
+                    RECUR_ARGS.with(|r| *r.borrow_mut() = Some(vals));
+                    return Err(RECUR.to_string());
+                }
+                "->" | "->>" => {
+                    let Some(first) = args.first() else { return Ok(V::Nil) };
+                    let mut cur = first.clone();
+                    for step in &args[1..] {
+                        let items = match &step.k {
+                            K::List(parts) if !parts.is_empty() => {
+                                let mut items = parts.clone();
+                                if name == "->" { items.insert(1, cur) } else { items.push(cur) }
+                                items
+                            }
+                            _ => vec![step.clone(), cur],
+                        };
+                        cur = Form { k: K::List(items), line: step.line, column: step.column };
+                    }
+                    return eval(&cur, env);
+                }
+                "case" => {
+                    let Some(e) = args.first() else { return Err(format!("line {}: case needs a value", f.line)) };
+                    let v = eval(e, env)?;
+                    let clauses = &args[1..];
+                    let mut i = 0;
+                    while i + 1 < clauses.len() {
+                        let hit = match &clauses[i].k {
+                            K::List(alts) => alts.iter().any(|a| rt::eq(&quote_data(a), &v)),
+                            _ => rt::eq(&quote_data(&clauses[i]), &v),
+                        };
+                        if hit {
+                            return eval(&clauses[i + 1], env);
+                        }
+                        i += 2;
+                    }
+                    if clauses.len() % 2 == 1 {
+                        return eval(&clauses[clauses.len() - 1], env);
+                    }
+                    return Err(format!("line {}: no matching case clause for {}", f.line, rt::pr(&v, true)));
+                }
+                "doseq" | "dotimes" => {
+                    let Some(K::Vector(bs)) = args.first().map(|x| &x.k) else {
+                        return Err(format!("line {}: {} needs a binding vector", f.line, name));
+                    };
+                    if name == "dotimes" {
+                        let n = rt::num(&eval(&bs[1], env)?) as i64;
+                        for i in 0..n {
+                            let mut e2 = env.clone();
+                            bind(&bs[0], V::Int(i), &mut e2)?;
+                            do_forms(&args[1..], &e2)?;
+                        }
+                        return Ok(V::Nil);
+                    }
+                    doseq_bindings(bs, &args[1..], env)?;
+                    return Ok(V::Nil);
+                }
+                "throw" => {
+                    let v = eval(&args[0], env)?;
+                    rt::throw_val(v);
+                }
+                "try" => return eval_try(args, env),
+                "comment" | "declare" => return Ok(V::Nil),
                 _ => {}
+            }
+            // Built-in forms shared with the compiler (for, letfn, condp,
+            // cond->, interop, ...) are rewritten and the result evaluated.
+            if !MACROS.with(|m| m.borrow().contains_key(name)) {
+                if let Some(out) = crate::desugar::builtin(f, name, xs)? {
+                    return eval(&out, env);
+                }
             }
         }
     }
@@ -287,6 +414,104 @@ fn call_catching(callee: &V, argv: &[V], line: usize, what: &str) -> R<V> {
         .map_err(|ex| format!("line {}: error in '{}': {}", line, what, rt::disp(&ex)))
 }
 
+/// `recur` unwinds to its loop or function as this error, with its
+/// arguments in RECUR_ARGS.
+const RECUR: &str = "\u{0}recur";
+
+thread_local! {
+    static RECUR_ARGS: RefCell<Option<Vec<V>>> = const { RefCell::new(None) };
+}
+
+fn take_recur() -> Vec<V> {
+    RECUR_ARGS.with(|r| r.borrow_mut().take()).unwrap_or_default()
+}
+
+fn doseq_bindings(bs: &[Form], body: &[Form], env: &Env) -> R<()> {
+    let Some(first) = bs.first() else { return do_forms(body, env).map(|_| ()) };
+    let Some(second) = bs.get(1) else { return Err(format!("line {}: doseq binding needs a value", first.line)) };
+    match &first.k {
+        K::Kw(k) if k == "let" => {
+            let K::Vector(lets) = &second.k else { return Err(format!("line {}: :let needs a vector", first.line)) };
+            let mut e2 = env.clone();
+            for pair in lets.chunks(2) {
+                let v = eval(&pair[1], &e2)?;
+                bind(&pair[0], v, &mut e2)?;
+            }
+            doseq_bindings(&bs[2..], body, &e2)
+        }
+        K::Kw(k) if k == "when" => {
+            if rt::truthy(&eval(second, env)?) { doseq_bindings(&bs[2..], body, env) } else { Ok(()) }
+        }
+        K::Kw(k) if k == "while" => {
+            if rt::truthy(&eval(second, env)?) { doseq_bindings(&bs[2..], body, env) } else { Err(STOP.to_string()) }
+        }
+        _ => {
+            let coll = eval(second, env)?;
+            let mut cur = coll;
+            while let Some((x, rest)) = rt::seq_step(&cur) {
+                let mut e2 = env.clone();
+                bind(first, x, &mut e2)?;
+                match doseq_bindings(&bs[2..], body, &e2) {
+                    Err(m) if m == STOP => break,
+                    r => r?,
+                }
+                cur = rest;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Ends the innermost doseq collection for `:while`.
+const STOP: &str = "\u{0}stop";
+
+fn eval_try(args: &[Form], env: &Env) -> R<V> {
+    let mut body = Vec::new();
+    let mut catches = Vec::new();
+    let mut finally = None;
+    for a in args {
+        match &a.k {
+            K::List(parts) if parts.first().and_then(sym_name) == Some("catch") => catches.push(parts.clone()),
+            K::List(parts) if parts.first().and_then(sym_name) == Some("finally") => finally = Some(parts[1..].to_vec()),
+            _ => body.push(a.clone()),
+        }
+    }
+    let env2 = env.clone();
+    let result = rt::catch_clj(move || match do_forms(&body, &env2) {
+        Ok(v) => v,
+        Err(m) => rt::throw_val(rt::s(&m)),
+    });
+    let out = match result {
+        Ok(v) => Ok(v),
+        Err(ex) => {
+            let mut handled = None;
+            for c in &catches {
+                if c.len() < 3 {
+                    continue;
+                }
+                let class = match &c[1].k {
+                    K::Sym(s) | K::Kw(s) | K::Str(s) => s.clone(),
+                    _ => String::new(),
+                };
+                if rt::truthy(&rt::c_rt_catches_Q(&[ex.clone(), rt::s(&class)])) {
+                    let mut e2 = env.clone();
+                    bind(&c[2], ex.clone(), &mut e2)?;
+                    handled = Some(do_forms(&c[3..], &e2));
+                    break;
+                }
+            }
+            match handled {
+                Some(r) => r,
+                None => rt::throw_val(ex),
+            }
+        }
+    };
+    if let Some(fin) = finally {
+        do_forms(&fin, env)?;
+    }
+    out
+}
+
 fn do_forms(forms: &[Form], env: &Env) -> R<V> {
     let mut last = V::Nil;
     for f in forms {
@@ -305,36 +530,88 @@ fn bind(pat: &Form, v: V, env: &mut Env) -> R<()> {
         }
         K::Vector(pats) => {
             let mut i = 0;
+            let mut n = 0;
             while i < pats.len() {
+                if matches!(&pats[i].k, K::Kw(k) if k == "as") {
+                    if let Some(p) = pats.get(i + 1) {
+                        bind(p, v.clone(), env)?;
+                    }
+                    i += 2;
+                    continue;
+                }
                 if sym_name(&pats[i]) == Some("&") {
                     let Some(rest) = pats.get(i + 1) else {
                         return Err(format!("line {}: '&' needs a binding", pat.line));
                     };
-                    bind(rest, rt::drop_seq(&v, i), env)?;
-                    break;
+                    bind(rest, rt::drop_seq(&v, n), env)?;
+                    i += 2;
+                    continue;
                 }
-                bind(&pats[i], rt::nth_nil(&v, i), env)?;
+                bind(&pats[i], rt::nth_nil(&v, n), env)?;
                 i += 1;
+                n += 1;
             }
             Ok(())
         }
         K::Map(pairs) => {
+            // A seq of key/value pairs (from `& {:keys ...}`) is a map.
+            let m = match &v {
+                V::List(_) | V::Lazy(_) => rt::c_apply(&[rt::fnv(rt::c_hash_map), v.clone()]),
+                _ => v.clone(),
+            };
+            let defaults: Vec<(String, Form)> = pairs
+                .chunks(2)
+                .filter(|p| matches!(&p[0].k, K::Kw(k) if k == "or"))
+                .filter_map(|p| match p.get(1).map(|x| &x.k) {
+                    Some(K::Map(ds)) => Some(ds.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>()
+                .chunks(2)
+                .filter_map(|d| Some((sym_name(&d[0])?.to_string(), d.get(1)?.clone())))
+                .collect();
+            let get = |name: &str, key: V, env: &mut Env| -> R<()> {
+                let mut val = rt::c_get(&[m.clone(), key]);
+                if matches!(val, V::Nil) {
+                    if let Some((_, d)) = defaults.iter().find(|(n, _)| n == name) {
+                        val = eval(d, env)?;
+                    }
+                }
+                env.push((name.to_string(), val));
+                Ok(())
+            };
             for pair in pairs.chunks(2) {
+                let Some(target) = pair.get(1) else { continue };
                 match &pair[0].k {
-                    K::Kw(k) if k == "keys" => {
-                        let K::Vector(names) = &pair[1].k else {
-                            return Err(format!("line {}: :keys needs a vector", pat.line));
+                    K::Kw(k) if k == "keys" || k == "strs" || k == "syms" => {
+                        let K::Vector(names) = &target.k else {
+                            return Err(format!("line {}: :{} needs a vector", pat.line, k));
                         };
                         for n in names {
-                            let Some(name) = sym_name(n) else {
-                                return Err(format!("line {}: :keys entries must be symbols", n.line));
+                            let full = match &n.k {
+                                K::Sym(x) | K::Kw(x) => x.clone(),
+                                _ => return Err(format!("line {}: :{} entries must be symbols", n.line, k)),
                             };
-                            let val = rt::c_get(&[v.clone(), rt::kw(name)]);
-                            env.push((name.to_string(), val));
+                            let local = full.rsplit('/').next().unwrap_or(&full).to_string();
+                            let key = match k.as_str() {
+                                "keys" => rt::kw(&full),
+                                "strs" => rt::s(&full),
+                                _ => rt::sym(&full),
+                            };
+                            get(&local, key, env)?;
                         }
                     }
                     K::Kw(k) if k == "or" => {}
-                    _ => return Err(format!("line {}: unsupported map destructuring in macro code", pat.line)),
+                    K::Kw(k) if k == "as" => bind(target, v.clone(), env)?,
+                    K::Sym(name) => {
+                        let key = eval(target, env)?;
+                        get(name, key, env)?;
+                    }
+                    _ => {
+                        let key = eval(target, env)?;
+                        bind(&pair[0], rt::c_get(&[m.clone(), key]), env)?;
+                    }
                 }
             }
             Ok(())
@@ -346,40 +623,53 @@ fn bind(pat: &Form, v: V, env: &mut Env) -> R<()> {
 /// A closure value for `(fn ...)` in macro code.
 fn make_fn(arities: Vec<Arity>, env: Env) -> V {
     rt::fnv(move |args: &[V]| -> V {
-        for (params, body) in &arities {
-            let amp = params.iter().position(|p| sym_name(p) == Some("&"));
-            let fixed = amp.unwrap_or(params.len());
-            let ok = match amp {
-                Some(_) => args.len() >= fixed,
-                None => args.len() == fixed,
-            };
-            if !ok {
-                continue;
-            }
-            let mut e = env.clone();
-            let mut bound: Result<(), String> = Ok(());
-            for (i, p) in params[..fixed].iter().enumerate() {
-                if let Err(e2) = bind(p, args[i].clone(), &mut e) {
-                    bound = Err(e2);
+        let mut args: Vec<V> = args.to_vec();
+        'call: loop {
+            for (params, body) in &arities {
+                let amp = params.iter().position(|p| sym_name(p) == Some("&"));
+                let fixed = amp.unwrap_or(params.len());
+                let ok = match amp {
+                    Some(_) => args.len() >= fixed,
+                    None => args.len() == fixed,
+                };
+                if !ok {
+                    continue;
                 }
-            }
-            if let Some(i) = amp {
-                if let Some(rest) = params.get(i + 1) {
-                    if let Err(e2) = bind(rest, rt::rest_seq(&args[fixed..]), &mut e) {
+                let mut e = env.clone();
+                let mut bound: Result<(), String> = Ok(());
+                for (i, p) in params[..fixed].iter().enumerate() {
+                    if let Err(e2) = bind(p, args[i].clone(), &mut e) {
                         bound = Err(e2);
                     }
                 }
+                if let Some(i) = amp {
+                    if let Some(rest) = params.get(i + 1) {
+                        if let Err(e2) = bind(rest, rt::rest_seq(&args[fixed..]), &mut e) {
+                            bound = Err(e2);
+                        }
+                    }
+                }
+                if let Err(msg) = bound {
+                    rt::throw_val(rt::s(&msg));
+                }
+                match do_forms(body, &e) {
+                    Ok(v) => return v,
+                    // recur in a function body runs it again with new arguments
+                    // (a variadic arity takes its rest argument as one value).
+                    Err(m) if m == RECUR => {
+                        let mut vals = take_recur();
+                        if amp.is_some() && vals.len() == fixed + 1 {
+                            let rest = vals.pop().unwrap();
+                            vals.extend(rt::items(&rest));
+                        }
+                        args = vals;
+                        continue 'call;
+                    }
+                    Err(msg) => rt::throw_val(rt::s(&msg)),
+                }
             }
-            if let Err(msg) = bound {
-                rt::throw_val(rt::s(&msg));
-            }
-            let mut last = V::Nil;
-            for b in body {
-                last = eval(b, &e).unwrap_or_else(|msg| rt::throw_val(rt::s(&msg)));
-            }
-            return last;
+            rt::throw_val(rt::s("Wrong number of args to macro function"))
         }
-        rt::throw_val(rt::s("Wrong number of args to macro function"))
     })
 }
 
@@ -494,76 +784,41 @@ fn expand_all(xs: &[Form]) -> R<Vec<Form>> {
     xs.iter().map(expand).collect()
 }
 
-/// Loads the macros and helper functions of a required namespace from
-/// `<base>/<ns path>.clj` (or `.cljd`). Only definitions are loaded; the
-/// namespace's code is not emitted.
-fn load_namespace(lib: &str, base: &Path, alias: Option<&str>) -> R<()> {
-    let rel = lib.replace('.', "/").replace('-', "_");
-    for ext in ["clj", "cljd", "cljc"] {
-        let path = base.join(format!("{}.{}", rel, ext));
-        if let Ok(src) = std::fs::read_to_string(&path) {
-            let mut reader = crate::reader::Reader::new(&src);
-            let mut forms = Vec::new();
-            while let Some(f) = reader.next_form()? {
-                forms.push(f);
-            }
-            return register(&forms, alias);
-        }
-    }
-    Ok(())
-}
-
 /// Registers every definition and macro, then expands macro calls in the
-/// program. `defmacro` forms are removed from the result.
+/// program. `defmacro` forms are removed from the result. Required
+/// namespaces with a source file are linked in first (see link.rs).
 pub fn expand_program(forms: Vec<Form>, base_dir: &Path) -> R<Vec<Form>> {
     GLOBALS.with(|g| g.borrow_mut().clear());
     MACROS.with(|m| m.borrow_mut().clear());
     GENSYM_N.with(|n| n.set(0));
 
-    // Required namespaces: macros are loaded for any namespace that has a
-    // source file next to the input. Plain .cljd libraries are not linked.
-    for f in &forms {
-        let K::List(xs) = &f.k else { continue };
-        if xs.first().and_then(sym_name) != Some("ns") {
-            continue;
-        }
-        for clause in xs.iter().skip(2) {
-            let K::List(parts) = &clause.k else { continue };
-            if !matches!(parts.first().map(|p| &p.k), Some(K::Kw(k)) if k == "require") {
-                continue;
-            }
-            for spec in parts.iter().skip(1) {
-                let (lib, rest): (String, &[Form]) = match &spec.k {
-                    K::Vector(v) => match v.first().map(|x| &x.k) {
-                        Some(K::Sym(s)) => (s.clone(), &v[1..]),
-                        _ => continue,
-                    },
-                    K::Sym(s) => (s.clone(), &[]),
-                    _ => continue,
-                };
-                if lib.starts_with("dart:") || lib.starts_with("clojure.") || lib.starts_with("cljd.") {
-                    continue;
-                }
-                let mut alias = None;
-                let mut i = 0;
-                while i + 1 < rest.len() {
-                    if let K::Kw(k) = &rest[i].k {
-                        if k == "as" {
-                            alias = sym_name(&rest[i + 1]).map(|s| s.to_string());
-                        }
-                    }
-                    i += 1;
-                }
-                load_namespace(&lib, base_dir, alias.as_deref())?;
-            }
-        }
-    }
+    let main_ns = link::ns_name(&forms);
+    let mut linker = Linker {
+        roots: link::source_roots(base_dir, main_ns.as_deref()),
+        done: HashSet::new(),
+        exports: HashMap::new(),
+        out: Vec::new(),
+    };
+    let reqs = link::requires(&forms);
+    linker.require_all(&reqs)?;
 
     register(&forms, None)?;
     crate::desugar::start_program(&forms);
+    let expanded = expand_namespace(&forms)?;
+    let map = link::renames(None, &reqs, &linker.exports);
+    let mut out = linker.out;
+    if map.is_empty() {
+        out.extend(expanded);
+    } else {
+        let r = link::Renamer { map: &map };
+        out.extend(expanded.iter().map(|f| r.form(f, &HashSet::new())));
+    }
+    Ok(out)
+}
 
+fn expand_namespace(forms: &[Form]) -> R<Vec<Form>> {
     let mut out = Vec::new();
-    for f in &forms {
+    for f in forms {
         if let K::List(xs) = &f.k {
             if xs.first().and_then(sym_name) == Some("defmacro") {
                 continue;
@@ -572,6 +827,56 @@ pub fn expand_program(forms: Vec<Form>, base_dir: &Path) -> R<Vec<Form>> {
         splice_top_level(expand(f)?, &mut out);
     }
     Ok(out)
+}
+
+struct Linker {
+    roots: Vec<PathBuf>,
+    /// Namespaces linked or being linked (a cycle is cut there).
+    done: HashSet<String>,
+    exports: HashMap<String, Vec<String>>,
+    out: Vec<Form>,
+}
+
+impl Linker {
+    fn require_all(&mut self, reqs: &[link::Require]) -> R<()> {
+        for r in reqs {
+            let Some((path, forms)) = link::find_namespace(&r.lib, &self.roots)? else { continue };
+            if !link::is_macro_only(&path) {
+                self.link(&r.lib, &path, &forms)?;
+            }
+            // The library's macros, usable as name and alias/name.
+            register(&forms, r.alias.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn link(&mut self, lib: &str, path: &Path, forms: &[Form]) -> R<()> {
+        if !self.done.insert(lib.to_string()) {
+            return Ok(());
+        }
+        let reqs = link::requires(forms);
+        self.require_all(&reqs)?;
+        register(forms, None)?;
+        crate::desugar::start_program(forms);
+        let in_file = |e: String| format!("{}: {}", path.display(), e);
+        let expanded = expand_namespace(forms).map_err(in_file)?;
+        let names = link::defined_names(&expanded);
+        let map = link::renames(Some((lib, &names)), &reqs, &self.exports);
+        let r = link::Renamer { map: &map };
+        for f in &expanded {
+            let K::List(xs) = &f.k else {
+                self.out.push(r.form(f, &HashSet::new()));
+                continue;
+            };
+            if xs.first().and_then(sym_name) == Some("ns") {
+                self.out.push(link::library_ns_form(f, &reqs));
+            } else {
+                self.out.push(r.form(f, &HashSet::new()));
+            }
+        }
+        self.exports.insert(lib.to_string(), names);
+        Ok(())
+    }
 }
 
 /// Top-level `(do ...)` forms are spliced, so definitions that macros

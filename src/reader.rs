@@ -196,6 +196,28 @@ impl Reader {
                         let _ = self.read()?;
                         return self.read();
                     }
+                    Some('"') => {
+                        // #"re" reads as (re-pattern "re"); backslashes stay
+                        // as written for the regex engine.
+                        self.bump();
+                        let mut raw = String::new();
+                        loop {
+                            match self.bump() {
+                                None => return self.err("unterminated regex"),
+                                Some('"') => break,
+                                Some('\\') => {
+                                    raw.push('\\');
+                                    match self.bump() {
+                                        Some(c) => raw.push(c),
+                                        None => return self.err("unterminated regex"),
+                                    }
+                                }
+                                Some(c) => raw.push(c),
+                            }
+                        }
+                        let at = |k| Form { k, line, column };
+                        K::List(vec![at(K::Sym("re-pattern".into())), at(K::Str(raw))])
+                    }
                     _ => return self.err("unsupported dispatch form '#'"),
                 }
             }
