@@ -73,6 +73,7 @@
   (case lib
     "clojure.math" "math_"
     "clojure.string" "str_"
+    "clojure.core.async" "async_"
     ("clojure.spec.alpha" "cljs.spec.alpha") "spec_"
     ("clojure.spec.gen.alpha" "cljs.spec.gen.alpha") "gen_"
     ("clojure.spec.test.alpha" "cljs.spec.test.alpha") "stest_"
@@ -81,8 +82,36 @@
 ;; ---------------------------------------------------------------------------
 ;; Program
 
+(spec/def ::k #{:nil :bool :int :float :str :char :kw :sym :list :vector
+                :map :set :fnlit :quote :deref :syntax-quote :unquote :unquote-splice})
+(spec/def ::v any?)
+(spec/def ::line (spec/and int? pos?))
+(spec/def ::column (spec/and int? pos?))
+(spec/def ::dead-function? boolean?)
+
+(defn cf-form-payload? [form]
+  (let [value (:v form)]
+    (case (:k form)
+      :nil (nil? value)
+      :bool (boolean? value)
+      :int (int? value)
+      :float (number? value)
+      (:str :char :kw :sym) (string? value)
+      (:list :vector :set :fnlit) (vector? value)
+      :map (and (vector? value) (even? (count value)))
+      (:quote :deref :syntax-quote :unquote :unquote-splice) (map? value)
+      false)))
+
+(spec/def ::form
+  (spec/and (spec/keys :req-un [::k ::v ::line] :opt-un [::column ::dead-function?])
+            cf-form-payload?))
+
+(spec/def ::compile-request (spec/tuple string? string? boolean? boolean? boolean?))
+
 (defn cf-compile-program [st forms invoke-main?]
   (doseq [f forms]
+    (when-not (spec/valid? ::form f)
+      (cf-err f (str "invalid compiler form\n" (spec/explain-str ::form f))))
     (when (= :list (:k f))
       (let [xs (:v f)
             h (cf-sym-name (first xs))]
@@ -104,8 +133,16 @@
         (case h
           "ns" nil
           "defmacro" nil
+          "rust/item"
+          (let [code (get xs 1)]
+            (when-not (and (= 2 (count xs)) (= :str (:k code)))
+              (cf-err f "rust/item needs one literal Rust string"))
+            (swap! items conj (cf-located st f (str (:v code) "\n"))))
           ("def" "defonce") (swap! items conj (cf-located st f (cf-def-item st f xs)))
-          ("defn" "defn-") (swap! items conj (cf-located st f (cf-defn-item st f xs)))
+          ("defn" "defn-")
+          (let [item (cf-defn-item st f xs)]
+            (when-not (:dead-function? f)
+              (swap! items conj (cf-located st f item))))
           (swap! main-stmts conj (str "let _ = " (cf-expr st f (cf-empty-env)) ";")))))
     (when (and invoke-main? (= :fn (get (:defs @st) "main")))
       (swap! main-stmts conj "f_main(&[]);"))
@@ -333,6 +370,12 @@
               (recur (rest as)
                      (str code "v__.push(" (cf-syntax-quote-code st x env) "); ")))))))))
 
+(defn cf-runtime-var? [r]
+  (contains? #{"spec__STcoll_check_limit_ST" "spec__STcoll_error_limit_ST" "spec__STfspec_iterations_ST"} r))
+
+(defn cf-runtime-value [r]
+  (if (cf-runtime-var? r) (str r "(&[])") (str "fnb(" r ")")))
+
 (defn cf-sym-value [st f name env]
   (if (or (not (str/includes? name "/")) (= name "/"))
     (if-let [r (cf-env-lookup env name)]
@@ -341,13 +384,13 @@
         :fn (str "fnv(f_" (cf-munge name) ")")
         :var (str "d_" (cf-munge name) ".with(|v| v.borrow().clone())")
         (if-let [r (get (:refers @st) name)]
-          (str "fnb(" r ")")
+          (cf-runtime-value r)
           (let [core (str "c_" (cf-munge name))]
             (if (cf-has-rt? core)
               (str "fnb(" core ")")
               (cf-err f (str "unable to resolve symbol '" name "'")))))))
     (if-let [r (cf-qualified st name)]
-      (str "fnb(" r ")")
+      (cf-runtime-value r)
       (cf-err f (str "unable to resolve symbol '" name "'")))))
 
 (defn cf-qualified [st name]
@@ -399,6 +442,12 @@
 
 (defn cf-special [st f name args env]
   (case name
+    ("rust/expr" "rust/call")
+    (let [code (first args)]
+      (when-not (= :str (:k code))
+        (cf-err f (str name " needs a literal Rust string")))
+      (rust-expression name (:v code) (cf-exprs st (vec (rest args)) env)))
+    "rust/item" (cf-err f "rust/item is only allowed at the top level")
     ("quote")
     (if (empty? args)
       (cf-err f "quote needs a form")
@@ -863,21 +912,24 @@
               name (cf-sym-name (first pair))]
           (when (nil? name)
             (cf-err (first pair) "binding expects a var name"))
-          (when (not= :var (get (:defs @st) name))
-            (cf-err (first pair) (str "unable to resolve var '" name "' in binding")))
-          (let [t (cf-fresh st "b")
+          (let [runtime (or (cf-qualified st name) (get (:refers @st) name))
+                var (cond
+                      (= :var (get (:defs @st) name)) (str "d_" (cf-munge name))
+                      (cf-runtime-var? runtime) (str runtime "_VAR")
+                      :else (cf-err (first pair) (str "unable to resolve var '" name "' in binding")))
+                t (cf-fresh st "b")
                 v (cf-expr st (second pair) env)]
             (recur (rest pairs)
                    (str code "let " t " = " v "; ")
-                   (conj vars [(cf-munge name) t]))))
+                   (conj vars [var t]))))
         (let [code2 (reduce (fn [c [var t]]
-                              (str c "d_" var ".push_binding(" t "); "))
+                              (str c var ".push_binding(" t "); "))
                             code vars)
               recurs-before (:try-recurs @st)
               body (cf-do-block st (vec (rest args)) (cf-in-try env))
               r (cf-fresh st "res")
               code3 (reduce (fn [c [var _]]
-                              (str c "d_" var ".pop_binding(); "))
+                              (str c var ".pop_binding(); "))
                             (str code2 "let " r " = catch_clj(|| " body "); ")
                             (reverse vars))]
           (cf-continue-parked-recur
@@ -999,11 +1051,17 @@
        (let [head (cf-sym-name (first (:v f)))]
          (or (= head "defmacro") (= head "ns")))))
 
-(defn cf-compile-source [src input invoke-main? mapped?]
-  (let [read-forms (read-all src)
-        forms (if (some cf-macro-source? read-forms)
-                (expand-macros src input)
-                read-forms)
-        st (cf-new)]
-    (swap! st assoc :mapped mapped? :repl (not invoke-main?))
-    (cf-compile-program st forms invoke-main?)))
+(defn cf-compile-source
+  ([src input invoke-main? mapped?]
+   (cf-compile-source src input invoke-main? mapped? false))
+  ([src input invoke-main? mapped? dce?]
+   (let [request [src input invoke-main? mapped? dce?]]
+     (when-not (spec/valid? ::compile-request request)
+       (throw (str "invalid compile request\n" (spec/explain-str ::compile-request request)))))
+   (let [read-forms (read-all src)
+         forms (if (or dce? (some cf-macro-source? read-forms))
+                 (expand-macros src input dce? invoke-main?)
+                 read-forms)
+         st (cf-new)]
+     (swap! st assoc :mapped mapped? :repl (not invoke-main?))
+     (cf-compile-program st forms invoke-main?))))

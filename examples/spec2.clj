@@ -5,6 +5,10 @@
 
 (s/def ::age (s/and int? #(>= % 0)))
 (s/def ::name string?)
+(s/def ::alias (s/conformer clojure.string/upper-case clojure.string/lower-case))
+(defmulti dispatch-spec :kind)
+(defmethod dispatch-spec :person [_] (s/keys :req-un [::name]))
+(s/def ::tagged (s/multi-spec dispatch-spec :kind))
 (s/def ::tags (s/coll-of keyword? :kind vector? :max-count 3))
 (s/def ::person (s/keys :req-un [::name ::age] :opt-un [::tags]))
 (s/def ::point (s/tuple int? int?))
@@ -64,4 +68,50 @@
            (every? even? (gen/sample (gen/fmap #(* 2 %) (gen/choose 0 10)) 10)))
   (let [[r] (stest/check `add {:clojure.spec.test.check/opts {:num-tests 50}})]
     (println (:sym r) (-> r :clojure.spec.test.check/ret :result) (-> r :clojure.spec.test.check/ret :num-tests)))
+  (let [pattern (s/& (s/+ int?) #(even? (count %)))]
+    (println (boolean (s/regex? pattern)) (nil? (s/spec? pattern))
+             (s/valid? pattern [1 2]) (s/valid? pattern [1])
+             (= '(1 2) (s/unform pattern (s/conform pattern [1 2])))
+             (some? (s/explain-data pattern [1]))))
+  (let [signature (s/fspec :args (s/cat :x (s/int-in 0 10)) :ret int?)]
+    (println (s/valid? signature inc) (s/valid? signature (constantly "bad"))
+             (count (s/exercise-fn inc 3 signature))
+             (int? ((gen/generate (s/gen signature)) 2))))
+  (let [value (s/double-in :min 0.0 :max 1.0)]
+    (println (s/valid? value 1.0) (s/valid? value 1)
+             (s/valid? value (gen/generate (s/gen value)))))
+  (let [start (java.util.Date. 0)
+        end (java.util.Date. 10)
+        period (s/inst-in start end)]
+    (println (s/valid? period start) (s/inst-in-range? start end end)
+             (s/valid? period (gen/generate (s/gen period)))
+             (s/int-in-range? 9007199254740992 9007199254740993 9007199254740992)))
+  (let [upper (s/conformer clojure.string/upper-case clojure.string/lower-case)]
+    (println (= ["a"] (s/conform (s/every upper) ["a"]))
+             (= ["A"] (s/conform (s/coll-of upper) ["a"]))
+             (= {"a" "b"} (s/conform (s/every-kv upper upper) {"a" "b"}))
+             (= {"a" "B"} (s/conform (s/map-of upper upper) {"a" "b"}))
+             (= {"A" "B"} (s/conform (s/map-of upper upper :conform-keys true) {"a" "b"}))))
+  (let [options (s/keys* :req-un [::age])
+        args (s/cat :start int? :options options :end string?)]
+    (println (s/conform args [0 :age 21 "end"])
+             (s/valid? options [:age -1])
+             (= '(:age 21) (s/unform options (s/conform options [:age 21])))))
+  (println (s/valid? (s/every int?) (iterate inc 0)))
+  (println (binding [s/*coll-check-limit* 1]
+             (and (= 1 s/*coll-check-limit*)
+                  (s/valid? (s/every int?) (list 1 "unchecked"))))
+           (= 101 s/*coll-check-limit*)
+           (binding [s/*fspec-iterations* 0]
+             (s/valid? (s/fspec :args (s/cat :x int?) :ret int?) (constantly "unchecked"))))
+  (println (s/valid? ::tagged {:kind :person :name "Ada"})
+           (s/valid? ::tagged {:kind :missing})
+           (s/valid? ::tagged (gen/generate (s/gen ::tagged))))
+  (let [person (s/keys :req-un [(or ::name (and ::alias ::age))])]
+    (println (s/valid? person {:name "Ada"})
+             (s/valid? person {:alias "ada"})
+             (= {:alias "ADA" :age 12} (s/conform person {:alias "ada" :age 12}))
+             (= {:alias "ada" :age 12} (s/unform person {:alias "ADA" :age 12}))))
+  (println (s/check-asserts?) (s/assert (throw "disabled spec was evaluated") -5))
+  (s/check-asserts true)
   (println (try (s/assert ::age -5) (catch Exception e (first (clojure.string/split-lines (ex-message e)))))))

@@ -84,11 +84,16 @@ fn lib_prefix(lib: &str) -> Option<&'static str> {
     match lib {
         "clojure.math" => Some("math_"),
         "clojure.string" => Some("str_"),
+        "clojure.core.async" => Some("async_"),
         "clojure.spec.alpha" | "cljs.spec.alpha" => Some("spec_"),
         "clojure.spec.gen.alpha" | "cljs.spec.gen.alpha" => Some("gen_"),
         "clojure.spec.test.alpha" | "cljs.spec.test.alpha" => Some("stest_"),
         _ => None,
     }
+}
+
+fn is_runtime_var(name: &str) -> bool {
+    matches!(name, "spec__STcoll_check_limit_ST" | "spec__STcoll_error_limit_ST" | "spec__STfspec_iterations_ST")
 }
 
 impl Compiler {
@@ -111,7 +116,7 @@ impl Compiler {
 
     /// Compiles a whole file of forms into a standalone Rust module body
     /// (without the runtime, which the caller prepends).
-    pub fn compile_program(&mut self, forms: &[Form], invoke_main: bool) -> R<String> {
+    fn compile_program(&mut self, forms: &[Form], invoke_main: bool, dce: bool) -> R<String> {
         // Pass 1: namespaces and definitions, so calls can be resolved in any order.
         for f in forms {
             if let K::List(xs) = &f.k {
@@ -134,12 +139,20 @@ impl Compiler {
         }
 
         // Pass 2: definitions become Rust items; other forms run from __clj_main.
+        let live = dce.then(|| crate::dce::reachable_functions(forms, invoke_main));
         let mut items = String::new();
         let mut main_stmts: Vec<String> = Vec::new();
         for f in forms {
             if let K::List(xs) = &f.k {
                 match xs.first().and_then(sym_name) {
                     Some("ns") | Some("defmacro") => continue,
+                    Some("rust/item") => {
+                        let [_, Form { k: K::Str(code), .. }] = xs.as_slice() else {
+                            return err(f, "rust/item needs one literal Rust string");
+                        };
+                        items.push_str(&self.located(f, format!("{code}\n")));
+                        continue;
+                    }
                     Some("def") | Some("defonce") => {
                         let item = self.def_item(f, xs)?;
                         items.push_str(&self.located(f, item));
@@ -147,7 +160,11 @@ impl Compiler {
                     }
                     Some("defn") | Some("defn-") => {
                         let item = self.defn_item(f, xs)?;
-                        items.push_str(&self.located(f, item));
+                        if live.as_ref().is_none_or(|names| {
+                            crate::dce::function_name(f).is_none_or(|name| names.contains(name))
+                        }) {
+                            items.push_str(&self.located(f, item));
+                        }
                         continue;
                     }
                     _ => {}
@@ -502,7 +519,7 @@ impl Compiler {
                 None => {}
             }
             if let Some(r) = self.refers.get(name) {
-                return Ok(format!("fnb({})", r));
+                return Ok(if is_runtime_var(r) { format!("{r}(&[])") } else { format!("fnb({r})") });
             }
             let core = format!("c_{}", munge(name));
             if has_rt(&core) {
@@ -511,7 +528,7 @@ impl Compiler {
             return err(f, format!("unable to resolve symbol '{}'", name));
         }
         if let Some(r) = self.qualified(name) {
-            return Ok(format!("fnb({})", r));
+            return Ok(if is_runtime_var(&r) { format!("{r}(&[])") } else { format!("fnb({r})") });
         }
         err(f, format!("unable to resolve symbol '{}'", name))
     }
@@ -536,6 +553,16 @@ impl Compiler {
         let args = &xs[1..];
         if let K::Sym(name) = &head.k {
             if env.lookup(name).is_none() {
+                if matches!(name.as_str(), "rust/expr" | "rust/call") {
+                    let Some(Form { k: K::Str(code), .. }) = args.first() else {
+                        return err(f, format!("{name} needs a literal Rust string"));
+                    };
+                    let argv = self.exprs(&args[1..], env)?;
+                    return Ok(crate::rt::clj_rust_expression(name, code, &argv));
+                }
+                if name == "rust/item" {
+                    return err(f, "rust/item is only allowed at the top level");
+                }
                 if let Some(code) = self.special(f, name, args, env)? {
                     return Ok(code);
                 }
@@ -1166,15 +1193,21 @@ impl Compiler {
             let Some(name) = sym_name(&pair[0]) else {
                 return err(&pair[0], "binding expects a var name");
             };
-            if self.defs.get(name) != Some(&DefKind::Var) {
+            let var = if self.defs.get(name) == Some(&DefKind::Var) {
+                format!("d_{}", munge(name))
+            } else if let Some(runtime) = self.qualified(name).or_else(|| self.refers.get(name).cloned())
+                .filter(|runtime| is_runtime_var(runtime))
+            {
+                format!("{runtime}_VAR")
+            } else {
                 return err(&pair[0], format!("unable to resolve var '{}' in binding", name));
-            }
+            };
             let t = self.fresh("b");
             code.push_str(&format!("let {} = {}; ", t, self.expr(&pair[1], env)?));
-            vars.push((munge(name), t));
+            vars.push((var, t));
         }
         for (var, t) in &vars {
-            code.push_str(&format!("d_{var}.push_binding({t}); "));
+            code.push_str(&format!("{var}.push_binding({t}); "));
         }
         let recurs_before = self.try_recurs;
         let mut body_env = env.clone();
@@ -1185,7 +1218,7 @@ impl Compiler {
         let r = self.fresh("res");
         code.push_str(&format!("let {r} = catch_clj(|| {body}); "));
         for (var, _) in vars.iter().rev() {
-            code.push_str(&format!("d_{var}.pop_binding(); "));
+            code.push_str(&format!("{var}.pop_binding(); "));
         }
         code.push_str(&format!("match {r} {{ Ok(v) => v, Err(e) => throw_val(e) }} }}"));
         Ok(self.continue_parked_recur(code, &r, &env.recur, recurs_before))
@@ -1285,6 +1318,12 @@ impl Compiler {
 /// Compiles one program: reads with reader::Reader, expands macros, then
 /// generates Rust. `base_dir` is where required .clj namespaces are looked up.
 pub fn compile_source(src: &str, base_dir: &std::path::Path, invoke_main: bool, mapped: bool) -> R<String> {
+    compile_source_with_dce(src, base_dir, invoke_main, mapped, false)
+}
+
+pub fn compile_source_with_dce(
+    src: &str, base_dir: &std::path::Path, invoke_main: bool, mapped: bool, dce: bool,
+) -> R<String> {
     let mut reader = crate::reader::Reader::new(src);
     let mut forms = Vec::new();
     while let Some(f) = reader.next_form()? {
@@ -1294,5 +1333,5 @@ pub fn compile_source(src: &str, base_dir: &std::path::Path, invoke_main: bool, 
     let mut c = Compiler::new();
     c.mapped = mapped;
     c.repl = !invoke_main;
-    c.compile_program(&forms, invoke_main)
+    c.compile_program(&forms, invoke_main, dce)
 }

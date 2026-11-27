@@ -43,6 +43,43 @@ assert source_map["source"] == sys.argv[2]
 assert any(span["original"] == [3, 5] for span in source_map["spans"])
 PY
 
+# --project writes a minimal Cargo project around the generated program.
+cat > "$tmp/project.clj" <<'CLJ'
+(defn main []
+  (println (str "project ok")))
+CLJ
+"$compiler" "$tmp/project.clj" --project "$tmp/my-app" > /dev/null
+test -f "$tmp/my-app/Cargo.toml"
+test -f "$tmp/my-app/src/main.rs"
+test -f "$tmp/my-app/.gitignore"
+grep -F 'name = "my-app"' "$tmp/my-app/Cargo.toml" > /dev/null
+rustc --edition 2021 -o "$tmp/project-bin" "$tmp/my-app/src/main.rs"
+test "$("$tmp/project-bin")" = "project ok"
+
+# --source-map writes the map next to the project's main.rs.
+"$compiler" "$tmp/project.clj" --project "$tmp/mapped-app" --source-map > /dev/null
+test -f "$tmp/mapped-app/src/main.rs.map"
+
+# --build runs cargo in the project and maps diagnostics back to Clojure.
+if command -v cargo > /dev/null; then
+  mkdir "$tmp/workspace"
+  printf '[workspace]\nmembers = []\n' > "$tmp/workspace/Cargo.toml"
+  "$compiler" - --project "$tmp/workspace/build" --build < "$tmp/project.clj" > /dev/null
+  test "$(cargo run --quiet --manifest-path "$tmp/workspace/build/Cargo.toml")" = "project ok"
+  if RUSTC="$tmp/rustc-stub" "$compiler" "$tmp/error.clj" --project "$tmp/broken-app" --build \
+      > /dev/null 2> "$tmp/project-build.err"; then
+    echo "Expected cargo build to reject the program" >&2
+    exit 1
+  fi
+  grep -F "Clojure source: $tmp/error.clj:3:10" "$tmp/project-build.err" > /dev/null
+fi
+
+# --project cannot be combined with a single-file destination.
+if "$compiler" "$tmp/project.clj" --project "$tmp/conflict" --stdout > /dev/null 2>&1; then
+  echo "Expected --project with --stdout to fail" >&2
+  exit 1
+fi
+
 cat > "$tmp/repl.clj" <<'CLJ'
 (def counter (atom {:value 0}))
 (def alias counter)
@@ -54,6 +91,10 @@ cat > "$tmp/repl.clj" <<'CLJ'
   (+ 1 2)
   (str "force-rustc-error"))
 @counter
+(def account (ref 2))
+(def account-alias account)
+(dosync (alter account + 3))
+@account-alias
 :reset
 counter
 :quit
@@ -66,6 +107,10 @@ alias
 twice
 42
 {:value 1}
+account
+account-alias
+5
+5
 OUT
 RUSTC="$tmp/rustc-stub" "$compiler" --repl < "$tmp/repl.clj" > "$tmp/repl.out" 2> "$tmp/repl.err"
 diff -u "$tmp/repl.expected" "$tmp/repl.out"

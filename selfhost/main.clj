@@ -13,26 +13,38 @@
     ""
     "Usage:"
     "  clj2rust <input.clj> [-o output.rs]"
+    "  clj2rust <input.clj> --project <dir>"
     "  clj2rust <input.clj> --stdout"
     "  clj2rust - --stdout"
     "  clj2rust --repl"
     ""
     "Options:"
     "  -o, --output <file>   Write Rust to <file>"
+    "      --project <dir>   Write a Cargo project into <dir>"
+    "      --rust-dep <name=version>  Add a registry dependency to the project"
+    "      --rust-path <name=path>    Add a local Cargo dependency to the project"
     "      --stdout          Write Rust to standard output"
     "      --source-map      Write an adjacent .rs.map for file output"
+    "      --dce             Omit unreachable Clojure function definitions"
     "      --build           Compile the Rust, mapping diagnostics to Clojure"
     "  -h, --help            Show this help"
     "  -v, --version         Show the version"
     ""
     "If no output is given, the input extension is replaced with .rs."
+    "A project contains Cargo.toml, src/main.rs and .gitignore; --build"
+    "then runs `cargo build` in the project directory."
     "Use '-' as the input path to read Clojure source from stdin."]))
 
 (defn parse-args [args]
-  (loop [i 0 opts {:input nil :output nil :stdout false :source-map false :build false}]
+  (loop [i 0 opts {:input nil :output nil :project nil :stdout false :source-map false
+                   :dce false :build false :rust-dependencies []}]
     (if (>= i (count args))
       (cond
         (nil? (:input opts)) (throw "no input file given (see --help)")
+        (and (some? (:project opts)) (or (some? (:output opts)) (:stdout opts)))
+        (throw "--project cannot be combined with -o/--output or --stdout")
+        (and (nil? (:project opts)) (seq (:rust-dependencies opts)))
+        (throw "--rust-dep and --rust-path require --project")
         (and (:stdout opts) (or (:source-map opts) (:build opts)))
         (throw "--source-map and --build require file output")
         :else opts)
@@ -49,11 +61,24 @@
             (recur (+ i 2) (assoc opts :output (get args (inc i))))
             (throw "missing value after -o/--output"))
 
+          (= a "--project")
+          (if (< (inc i) (count args))
+            (recur (+ i 2) (assoc opts :project (get args (inc i))))
+            (throw "missing value after --project"))
+
+          (or (= a "--rust-dep") (= a "--rust-path"))
+          (if (< (inc i) (count args))
+            (recur (+ i 2) (update opts :rust-dependencies conj [(get args (inc i)) (= a "--rust-path")]))
+            (throw (str "missing value after " a)))
+
           (= a "--stdout")
           (recur (inc i) (assoc opts :stdout true))
 
           (= a "--source-map")
           (recur (inc i) (assoc opts :source-map true))
+
+          (= a "--dce")
+          (recur (inc i) (assoc opts :dce true))
 
           (= a "--build")
           (recur (inc i) (assoc opts :build true))
@@ -75,8 +100,8 @@
     (str (subs input 0 (- (count input) 4)) ".rs")
     :else (str input ".rs")))
 
-(defn rust-program [source input invoke-main? mapped?]
-  (str header runtime-source "\n" (cf-compile-source source input invoke-main? mapped?)))
+(defn rust-program [source input invoke-main? mapped? dce?]
+  (str header runtime-source "\n" (cf-compile-source source input invoke-main? mapped? dce?)))
 
 (defn repl-read [source]
   (try
@@ -104,7 +129,7 @@
 
 (defn repl-compile [source]
   (try
-    [nil (rust-program source "-" false true)]
+    [nil (rust-program source "-" false true false)]
     (catch Exception e [(str e) nil])))
 
 (defn main []
@@ -117,9 +142,18 @@
         (when (some? opts)
           (let [input (:input opts)
                 source (if (= input "-") (stdin-slurp) (slurp input))
-                program (rust-program source input true (or (:source-map opts) (:build opts)))]
-            (if (:stdout opts)
+                program (rust-program source input true
+                                      (or (:source-map opts) (:build opts)) (:dce opts))]
+            (cond
+              (some? (:project opts))
+              (let [dir (:project opts)]
+                (write-project input source dir program (:source-map opts) (:build opts) (:rust-dependencies opts))
+                (println (str "wrote " dir)))
+
+              (:stdout opts)
               (print program)
+
+              :else
               (let [out (if (some? (:output opts))
                           (:output opts)
                           (if (= input "-")

@@ -24,6 +24,7 @@ type R<T> = Result<T, String>;
 const RUNTIME_LIBS: &[&str] = &[
     "clojure.math",
     "clojure.string",
+    "clojure.core.async",
     "clojure.spec.alpha",
     "cljs.spec.alpha",
     "clojure.spec.gen.alpha",

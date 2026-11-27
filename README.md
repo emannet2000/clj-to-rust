@@ -14,7 +14,95 @@ cargo build --release
 rustc --edition 2021 -o hello hello.rs && ./hello
 ```
 
-Options: `-o <file>`, `--stdout`, `-` (read stdin), `-h`, `-v`.
+Options: `-o <file>`, `--project <dir>`, `--stdout`, `-` (read stdin), `-h`, `-v`.
+
+Add `--dce` to omit unreachable Clojure function definitions from generated
+Rust. Reachability follows references from `main`, top-level expressions,
+and global initializers through the program and its linked namespaces.
+The compiler checks every function for errors before emitting the reachable
+definitions.
+
+## Cargo projects
+
+Use `--project <dir>` to emit a ready-to-build Cargo project instead of a
+single file:
+
+```sh
+./target/release/clj2rust examples/hello.clj --project hello-app
+cd hello-app && cargo run
+```
+
+The project contains `Cargo.toml`, `src/main.rs` and a `.gitignore` that
+ignores `/target`. It builds independently even inside another Cargo workspace.
+The package name comes from the directory name. Invalid characters become
+`_`, and names starting with a digit or reserved by Cargo get an `app-`
+prefix. Use a dedicated output directory because rerunning the command
+replaces the generated files. `--source-map` writes
+`src/main.rs.map`, and `--build` runs `cargo build` in the project directory,
+mapping diagnostics back to the Clojure source.
+
+## Rust interop
+
+Use a top-level `rust/item` to add Rust functions, imports, or other module
+items. `rust/call` calls a Rust function with signature `fn(&[V]) -> V`.
+`rust/expr` evaluates inline Rust with the evaluated Clojure arguments
+available as `args: &[V]` and returns a `V`, the generated runtime's value type.
+
+```clojure
+(rust/item "fn greet(args: &[V]) -> V { s(&format!(\"Hello, {}\", disp(&args[0]))) }")
+(defn main []
+  (println (rust/call "greet" "Ada"))
+  (println (rust/expr "V::Int(to_i64(&args[0]).abs())" -42)))
+```
+
+Use `--rust-dep NAME=VERSION` for a registry crate or
+`--rust-path NAME=PATH` for a local Cargo crate. Repeat either option to add
+more dependencies. Local paths resolve relative to the working directory.
+For example, this creates and builds a Cargo project that can use `serde_json`
+from its Rust interop forms.
+
+```sh
+cargo run -- app.clj --project my-app --rust-dep serde_json=1 --build
+```
+
+When reachable Rust interop is present, `--dce` retains Clojure functions
+because Rust can refer to their generated symbols directly.
+
+## Core.async
+
+Require `[clojure.core.async :as async]` for channels in generated Rust.
+Supported operations include fixed, dropping, sliding, and promise channels,
+blocking and callback puts and takes, `offer!`, `poll!`, `timeout`,
+`alts!`/`alts!!`, `alt!`/`alt!!`, and channel helpers such as `pipe` and
+`into`.
+
+```sh
+cargo run -- examples/core_async.clj --project core-async-demo
+cargo run --manifest-path core-async-demo/Cargo.toml
+```
+
+`go`, `go-loop`, and `thread` run on native threads. A waiting `<!` or
+`>!` inside a `go` block occupies that thread. Channel transducers and
+the higher-level pipeline, mult, mix, and pub APIs are currently unsupported.
+
+## Software transactional memory
+
+Use `ref` and `dosync` for transactional state. Transactions read a consistent
+snapshot, see their own staged writes, and publish changes together. Conflicts
+on refs written by `alter` or `ref-set`, or protected by `ensure`, retry the
+transaction. `commute` reapplies its update to the latest committed value.
+
+Ref validators run before commit. Ref watches and agent sends issued within
+the transaction run after a successful commit. `io!` rejects calls inside
+a transaction.
+
+```sh
+cargo run -- examples/stm.clj --project stm-demo
+cargo run --manifest-path stm-demo/Cargo.toml
+```
+
+The runtime retains ref versions needed by active snapshots. JVM-specific ref
+history tuning and introspection are unsupported.
 
 ## Source-mapped diagnostics
 
@@ -22,7 +110,8 @@ Use `--source-map` with file output to write an adjacent `.rs.map` file.
 The JSON map records the input path and the start and end of each generated
 Rust span with its original Clojure location. Lines and columns start at 1.
 Use `--build` to emit Rust and its map, invoke `rustc`, and show the original
-Clojure location and excerpt alongside each mapped diagnostic.
+Clojure location and excerpt alongside each mapped diagnostic. With
+`--project`, `--build` invokes `cargo build` instead.
 
 ```sh
 ./selfhost/stage2 examples/hello.clj --build -o /tmp/hello.rs
@@ -45,9 +134,10 @@ user=> :quit
 ```
 
 Use `:help` for commands and `:reset` to clear definitions and state. The
-REPL restores data-valued globals and atoms between evaluations, including
-shared references to the same atom. Function values are rebuilt from their
-definitions, so state held only in a closure lasts for one evaluation. Rust
+REPL restores data-valued globals, atoms, and refs between evaluations,
+including aliases to the same atom or ref. The REPL rebuilds functions and
+refs with function validators or watches from their definitions, so state
+held only in those values lasts for one evaluation. Rust
 compiler diagnostics include locations in the REPL input.
 
 ## Tests
@@ -63,7 +153,9 @@ selfhost/build.sh             # bootstrap, fixed point, examples, probe, CLI
 ## Self-hosting
 
 `selfhost/` contains the transpiler written in the Clojure subset that it
-itself compiles. The Rust binary is only the bootstrap compiler:
+itself compiles. Its compiler uses `clojure.spec.alpha` to validate compilation
+requests and top-level forms before code generation. The Rust binary is only
+the bootstrap compiler:
 
 ```sh
 cd selfhost
@@ -96,6 +188,9 @@ BOOT=./stage2 ./build.sh
 `gen.py` asks `$BOOT` for `--runtime-source`, and the self-hosted compiler
 implements that mode alongside the rest of the CLI. This rebuilds the whole
 chain from `stage2` alone and reaches the same fixed point.
+
+Set `CLJ2RUST_DCE=1` when running `build.sh` to apply dead code elimination
+throughout the bootstrap and example checks.
 
 The sources are split by concern, all in plain Clojure:
 
@@ -173,9 +268,9 @@ Supported:
   threads. `deref` of a future or promise blocks (with an optional
   timeout), and exceptions in a future are rethrown by `deref`. `swap!` is a
   compare-and-set loop. Agents apply actions in order; `await` waits for
-  them. `dosync` and `locking` take one global reentrant lock, so
-  transactions are serialized. A program waits for its threads before it
-  exits.
+  them. Ref transactions run concurrently and serialize commits. `locking`
+  uses a global reentrant lock. A program waits for futures and agent workers
+  before it exits.
 - Core library: arithmetic, comparison, predicates, printing, collections,
   sorted maps and sets (`sorted-map-by`, `sorted-set-by`, `subseq`,
   `rsubseq`; they stay sorted under `assoc`/`conj`), sequences, atoms,
@@ -189,13 +284,18 @@ Supported:
   the pattern has groups.
 - `clojure.spec.alpha`: `def`, `and`, `or`, `nilable`, `keys` (`:req`,
   `:opt`, `:req-un`, `:opt-un`), `merge`, `coll-of`/`every` (`:kind`,
-  `:count`, `:min-count`, `:max-count`, `:distinct`), `map-of`, `tuple`,
-  `int-in`, `double-in`, the regex ops `cat`, `alt`, `*`, `+`, `?`,
+  `:count`, `:min-count`, `:max-count`, `:distinct`), `map-of`, `every-kv`, `tuple`,
+  `int-in`, `int-in-range?`, `inst-in`, `inst-in-range?`, `double-in`,
+  the regex ops `cat`, `alt`, `*`, `+`, `?`, `&`, `keys*`,
   `valid?`, `conform`, `conformer`, `unform`, `registry`, `get-spec`, `explain`, `explain-str`, `explain-data` (with
-  predicate source forms), `assert`, `form`, `describe`, `fdef`, `gen`,
-  `exercise`, `with-gen`; `clojure.spec.gen.alpha` (`sample`, `generate`,
+  predicate source forms), `explain-out`, `assert`, `check-asserts`,
+  `check-asserts?`, `form`, `describe`,
+  `spec?`, `regex?`, `fdef`, `fspec`, `multi-spec`, `gen`,
+  `exercise`, `exercise-fn`, `with-gen`; `clojure.spec.gen.alpha` (`sample`, `generate`,
   `elements`, `return`, `fmap`, `such-that`, `one-of`, `choose`, `vector`,
   `tuple` and type generators); `clojure.spec.test.alpha/check`.
+  `binding` supports Spec's `*coll-check-limit*`, `*coll-error-limit*`,
+  and `*fspec-iterations*`.
 - Interop: string, number and collection methods; `Date.`, `Instant`
   (`now`, `parse`, fields), `Random.`, `ArrayList.`,
   `HashMap.`, `HashSet.` (mutable), `StringBuilder.`, `Object.`,
@@ -219,7 +319,6 @@ Not supported:
 
 - Interop with classes outside the emulated set above: the transpiler
   reports the constructor or method instead of emitting broken code.
-- Real STM: transactions do not retry; they run one at a time.
 - `clojure.spec.test.alpha/instrument` (calls are compiled to direct
   function calls).
 
@@ -233,3 +332,18 @@ Known limitations of the runtime:
   a parked-argument handoff rather than a direct jump.
 - Division of two integers returns an integer when exact, otherwise a float
   (`(/ 10 2)` is `5`).
+
+## Transducers
+
+Omit the collection argument from operations such as `map`, `filter`,
+`take`, and `partition-all` to build transducers. Compose them with `comp`.
+Use `transduce` to reduce, `into` to collect, `sequence` to produce a lazy
+sequence, or `eduction` to apply the transformation anew for each reduction.
+
+```clojure
+(def xf (comp (filter odd?) (map inc) (take 3)))
+(into [] xf (range 20))     ; => [2 4 6]
+(transduce xf + (range 20)) ; => 12
+```
+
+Use `completing` to give a custom reducing function a completion step.

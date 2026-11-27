@@ -14,3 +14,7 @@
 
 /target/
 /cljd2rust
+
+/target/
+/cljd2rust
+*.sw?

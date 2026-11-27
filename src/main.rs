@@ -4,6 +4,7 @@
 //! printing, core functions) followed by the translated program.
 
 mod compiler;
+mod dce;
 mod desugar;
 mod link;
 mod macros;
@@ -37,19 +38,26 @@ fn usage() -> String {
         "",
         "Usage:",
         "  clj2rust <input.clj> [-o output.rs]",
+        "  clj2rust <input.clj> --project <dir>",
         "  clj2rust <input.clj> --stdout",
         "  clj2rust - --stdout",
         "  clj2rust --repl",
         "",
         "Options:",
         "  -o, --output <file>   Write Rust to <file>",
+        "      --project <dir>   Write a Cargo project into <dir>",
+        "      --rust-dep <name=version>  Add a registry dependency to the project",
+        "      --rust-path <name=path>    Add a local Cargo dependency to the project",
         "      --stdout          Write Rust to standard output",
         "      --source-map      Write an adjacent .rs.map for file output",
+        "      --dce             Omit unreachable Clojure function definitions",
         "      --build           Compile the Rust, mapping diagnostics to Clojure",
         "  -h, --help            Show this help",
         "  -v, --version         Show the version",
         "",
         "If no output is given, the input extension is replaced with .rs.",
+        "A project contains Cargo.toml, src/main.rs and .gitignore; --build",
+        "then runs `cargo build` in the project directory.",
         "Use '-' as the input path to read Clojure source from stdin.",
     ]
     .join("\n")
@@ -58,8 +66,11 @@ fn usage() -> String {
 struct Opts {
     input: Option<String>,
     output: Option<String>,
+    project: Option<String>,
+    rust_dependencies: Vec<(String, bool)>,
     stdout: bool,
     source_map: bool,
+    dce: bool,
     build: bool,
 }
 
@@ -67,8 +78,11 @@ fn parse_args(args: &[String]) -> Result<Option<Opts>, String> {
     let mut opts = Opts {
         input: None,
         output: None,
+        project: None,
+        rust_dependencies: Vec::new(),
         stdout: false,
         source_map: false,
+        dce: false,
         build: false,
     };
     let mut i = 0;
@@ -86,8 +100,19 @@ fn parse_args(args: &[String]) -> Result<Option<Opts>, String> {
                 i += 1;
                 opts.output = Some(args.get(i).ok_or("missing value after -o/--output")?.clone());
             }
+            "--project" => {
+                i += 1;
+                opts.project = Some(args.get(i).ok_or("missing value after --project")?.clone());
+            }
+            "--rust-dep" | "--rust-path" => {
+                let flag = &args[i];
+                i += 1;
+                let value = args.get(i).ok_or_else(|| format!("missing value after {flag}"))?;
+                opts.rust_dependencies.push((value.clone(), flag == "--rust-path"));
+            }
             "--stdout" => opts.stdout = true,
             "--source-map" => opts.source_map = true,
+            "--dce" => opts.dce = true,
             "--build" => opts.build = true,
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!("unknown option: {}", other))
@@ -103,6 +128,12 @@ fn parse_args(args: &[String]) -> Result<Option<Opts>, String> {
     }
     if opts.input.is_none() {
         return Err("no input file given (see --help)".to_string());
+    }
+    if opts.project.is_some() && (opts.output.is_some() || opts.stdout) {
+        return Err("--project cannot be combined with -o/--output or --stdout".to_string());
+    }
+    if opts.project.is_none() && !opts.rust_dependencies.is_empty() {
+        return Err("--rust-dep and --rust-path require --project".into());
     }
     if opts.stdout && (opts.source_map || opts.build) {
         return Err("--source-map and --build require file output".to_string());
@@ -196,8 +227,17 @@ fn run() -> Result<(), String> {
         Some(p) if !p.as_os_str().is_empty() && input != "-" => p.to_path_buf(),
         _ => std::path::PathBuf::from("."),
     };
-    let body = compiler::compile_source(&source, &base_dir, true, opts.source_map || opts.build)?;
+    let body = compiler::compile_source_with_dce(
+        &source, &base_dir, true, opts.source_map || opts.build, opts.dce,
+    )?;
     let program = program(&body);
+
+    if let Some(dir) = &opts.project {
+        rt::clj_write_project(
+            &input, &source, dir, &program, opts.source_map, opts.build, &opts.rust_dependencies,
+        )?;
+        return Ok(());
+    }
 
     if opts.stdout {
         std::io::stdout()

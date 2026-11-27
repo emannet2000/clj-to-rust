@@ -1,5 +1,5 @@
 // Scans runtime/clj_rt.rs for the callable library functions (c_*, str_*,
-// math_*, spec_*, gen_*, stest_*) so the code generator can check that a name exists before it
+// math_*, spec_*, gen_*, stest_*, async_*) so the code generator can check that a name exists before it
 // emits a call to it.
 use std::env;
 use std::fs;
@@ -20,6 +20,7 @@ fn main() {
                 || name.starts_with("math_")
                 || name.starts_with("spec_")
                 || name.starts_with("gen_")
+                || name.starts_with("async_")
                 || name.starts_with("stest_") {
                 names.push(name);
             }
@@ -46,7 +47,7 @@ fn main() {
     let mut runtime = src;
     runtime.push_str("\nmod rt { pub use super::*; }\n");
     runtime.push_str(&table);
-    for name in ["reader", "syntax", "desugar", "link", "macros"] {
+    for name in ["reader", "syntax", "desugar", "link", "macros", "dce"] {
         let path = format!("src/{name}.rs");
         println!("cargo:rerun-if-changed={path}");
         let module = fs::read_to_string(path).expect("read compiler module");

@@ -19,6 +19,7 @@ thread_local! {
     static COUNTER: RefCell<usize> = RefCell::new(0);
     /// Names that refer to clojure.spec.alpha: its aliases and full names.
     static SPEC_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static ASYNC_NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 }
 
 /// Resets per-program state: the namespace name and the record and type
@@ -45,7 +46,18 @@ pub fn start_program(forms: &[Form]) {
     NS.with(|n| *n.borrow_mut() = ns);
     TYPES.with(|t| *t.borrow_mut() = types);
     let mut spec_names: HashSet<String> = SPEC_LIBS.iter().map(|s| s.to_string()).collect();
+    let mut async_names = HashMap::new();
     for r in crate::link::requires(forms) {
+        if r.lib == "clojure.core.async" {
+            for op in ["go", "go-loop", "thread", "alt!", "alt!!"] {
+                if let Some(alias) = &r.alias {
+                    async_names.insert(format!("{alias}/{op}"), op.to_string());
+                }
+                if r.refer_all || r.refers.iter().any(|referred| referred == op) {
+                    async_names.insert(op.to_string(), op.to_string());
+                }
+            }
+        }
         if SPEC_LIBS.contains(&r.lib.as_str()) {
             if let Some(a) = r.alias {
                 spec_names.insert(a);
@@ -53,7 +65,63 @@ pub fn start_program(forms: &[Form]) {
         }
     }
     SPEC_NAMES.with(|n| *n.borrow_mut() = spec_names);
+    ASYNC_NAMES.with(|n| *n.borrow_mut() = async_names);
     COUNTER.with(|c| *c.borrow_mut() = 0);
+}
+
+fn async_alt(b: &B, f: &Form, ops: &str, args: &[Form]) -> R<Form> {
+    if args.len() % 2 != 0 {
+        return err(f, "alt! and alt!! need pairs of port operations and result expressions");
+    }
+    let result = b.gensym("alt_result");
+    let selected = b.gensym("alt_port");
+    let mut bindings = Vec::new();
+    let mut ports = Vec::new();
+    let mut options = Vec::new();
+    let mut branches = Vec::new();
+    for pair in args.chunks_exact(2) {
+        let [source, body] = pair else { unreachable!() };
+        if matches!(&source.k, K::Kw(k) if k == "priority" || k == "default") {
+            options.extend_from_slice(pair);
+            continue;
+        }
+        let sources = match &source.k {
+            K::Vector(sources) => sources.as_slice(),
+            _ => std::slice::from_ref(source),
+        };
+        let mut tests = Vec::new();
+        for source in sources {
+            let port = b.gensym("alt_channel");
+            if let K::Vector(put) = &source.k {
+                let [channel, value] = put.as_slice() else { return err(source, "alt put needs a channel and value") };
+                let item = b.gensym("alt_value");
+                bindings.extend([port.clone(), channel.clone(), item.clone(), value.clone()]);
+                ports.push(b.vec(vec![port.clone(), item]));
+            } else {
+                bindings.extend([port.clone(), source.clone()]);
+                ports.push(port.clone());
+            }
+            tests.push(b.call("=", vec![selected.clone(), port]));
+        }
+        branches.push(b.call("or", tests));
+        let body = match &body.k {
+            K::List(parts) if matches!(parts.first().map(|f| &f.k), Some(K::Vector(_))) => {
+                let mut inner = vec![b.vec(vec![parts[0].clone(), result.clone()])];
+                inner.extend_from_slice(&parts[1..]);
+                b.call("let", inner)
+            }
+            _ => body.clone(),
+        };
+        branches.push(body);
+    }
+    let mut selection = vec![b.vec(ports)];
+    selection.extend(options);
+    bindings.extend([
+        result.clone(), b.call(ops, selection),
+        selected, b.call("second", vec![result.clone()]),
+    ]);
+    branches.extend([b.kw("else"), b.call("first", vec![result])]);
+    Ok(b.call("let", vec![b.vec(bindings), b.call("cond", branches)]))
 }
 
 fn sym_name(f: &Form) -> Option<&str> {
@@ -120,11 +188,11 @@ fn spec_op_name(name: &str) -> Option<&str> {
 /// wrapped with their source form.
 fn spec_pred_args(op: &str, n: usize) -> Vec<usize> {
     match op {
-        "and" | "merge" | "tuple" => (0..n).collect(),
-        "or" | "alt" | "cat" => (1..n).step_by(2).collect(),
+        "and" | "merge" | "tuple" | "&" => (0..n).collect(),
+        "or" | "alt" | "cat" | "fspec" => (1..n).step_by(2).collect(),
         "nilable" | "*" | "+" | "?" | "spec" | "coll-of" | "every" | "valid?" | "conform" | "unform" | "explain"
         | "explain-str" | "explain-data" | "assert" | "gen" | "exercise" | "form" | "describe" | "with-gen" => vec![0],
-        "map-of" | "conformer" => vec![0, 1],
+        "map-of" | "every-kv" | "conformer" => vec![0, 1],
         "def" => vec![1],
         _ => Vec::new(),
     }
@@ -169,6 +237,42 @@ fn rename_sym(f: &Form, from: &str, to: &str) -> Form {
 /// Spec calls with their predicates' source forms; (s/fdef f ...) passes the
 /// function itself.
 fn spec_call(b: &B, f: &Form, name: &str, op: &str, args: &[Form]) -> R<Option<Form>> {
+    if op == "assert" {
+        let [spec, value] = args else { return err(f, "spec assert needs a spec and a value") };
+        let (prefix, _) = name.split_once('/').unwrap();
+        let spec = spec_pred(b, spec).unwrap_or_else(|| spec.clone());
+        return Ok(Some(b.call("if", vec![
+            b.call(&format!("{prefix}/check-asserts?"), Vec::new()),
+            b.call(&format!("{prefix}/assert*"), vec![spec, value.clone()]),
+            value.clone(),
+        ])));
+    }
+    if op == "multi-spec" {
+        let [multi, retag] = args else { return err(f, "multi-spec needs a multimethod and a retag") };
+        return Ok(Some(b.call("rt-spec-multi-spec", vec![
+            b.call("quote", vec![multi.clone()]), multi.clone(),
+            retag.clone(), b.call("quote", vec![retag.clone()]),
+        ])));
+    }
+    if matches!(op, "keys" | "keys*") {
+        let mut out = vec![b.sym(name)];
+        let mut changed = false;
+        for pair in args.chunks(2) {
+            out.push(pair[0].clone());
+            if let Some(value) = pair.get(1) {
+                let is_requirement = matches!(&pair[0].k, K::Kw(k) if k == "req" || k == "req-un");
+                if is_requirement && matches!(&value.k, K::Vector(items)
+                    if items.iter().any(|item| matches!(item.k, K::List(_))))
+                {
+                    out.push(b.call("quote", vec![value.clone()]));
+                    changed = true;
+                } else {
+                    out.push(value.clone());
+                }
+            }
+        }
+        return Ok(changed.then(|| b.list(out)));
+    }
     if op == "fdef" {
         let Some(fname) = args.first() else { return err(f, "fdef needs a function name") };
         let mut call = vec![b.list(vec![b.sym("quote"), fname.clone()]), fname.clone()];
@@ -199,6 +303,23 @@ fn spec_call(b: &B, f: &Form, name: &str, op: &str, args: &[Form]) -> R<Option<F
 pub fn builtin(f: &Form, name: &str, xs: &[Form]) -> R<Option<Form>> {
     let b = B { at: f };
     let args = &xs[1..];
+    let async_op = name.strip_prefix("clojure.core.async/").map(str::to_string)
+        .or_else(|| ASYNC_NAMES.with(|names| names.borrow().get(name).cloned()));
+    match async_op.as_deref() {
+        Some("alt!") => return async_alt(&b, f, "clojure.core.async/alts!", args).map(Some),
+        Some("alt!!") => return async_alt(&b, f, "clojure.core.async/alts!!", args).map(Some),
+        _ => {}
+    }
+    let body = match async_op.as_deref() {
+        Some("go" | "thread") => Some(args.to_vec()),
+        Some("go-loop") => Some(vec![b.call("loop", args.to_vec())]),
+        _ => None,
+    };
+    if let Some(body) = body {
+        let mut closure = vec![b.sym("fn"), b.vec(Vec::new())];
+        closure.extend(body);
+        return Ok(Some(b.call("clojure.core.async/thread-call", vec![b.list(closure)])));
+    }
     if let Some(op) = spec_op_name(name) {
         return spec_call(&b, f, name, op, args);
     }
@@ -226,6 +347,14 @@ pub fn builtin(f: &Form, name: &str, xs: &[Form]) -> R<Option<Form>> {
         "delay" => b.call("rt-delay", vec![thunk(&b, args)]),
         "future" => b.call("rt-future", vec![thunk(&b, args)]),
         "dosync" => b.call("rt-dosync", vec![thunk(&b, args)]),
+        "sync" if !args.is_empty() => b.call("rt-dosync", vec![thunk(&b, &args[1..])]),
+        "io!" => {
+            let (message, body) = match args.first().map(|f| &f.k) {
+                Some(K::Str(message)) => (message.as_str(), &args[1..]),
+                _ => ("I/O in transaction", args),
+            };
+            b.call("rt-io", vec![b.str(message), thunk(&b, body)])
+        }
         "time" => b.call("do", args.to_vec()),
         "pvalues" => b.call("pcalls", args.iter().map(|x| thunk(&b, std::slice::from_ref(x))).collect()),
         "with-open" => {

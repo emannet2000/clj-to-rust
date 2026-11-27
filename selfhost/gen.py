@@ -34,7 +34,7 @@ def escape(s: str) -> str:
 names = sorted(
     set(
         re.findall(
-            r"^pub fn ((?:c_|str_|math_|spec_|gen_|stest_)[A-Za-z0-9_]+)", runtime, re.MULTILINE
+            r"^pub fn ((?:c_|str_|math_|spec_|gen_|stest_|async_)[A-Za-z0-9_]+)", runtime, re.MULTILINE
         )
     )
 )
