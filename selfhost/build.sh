@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Bootstrap the self-hosted transpiler.
 #
-#   stage0 = the hand-written Rust compiler (../target/release/clj2rust)
+#   stage0 = the bootstrap compiler: the hand-written Rust binary by default,
+#            or any existing stage with BOOT=./stage2
 #   stage1 = stage0 compiles selfhost/clj2rust.clj
 #   stage2 = stage1 compiles the same source
 #   stage3 = stage2 compiles the same source
@@ -41,10 +42,26 @@ echo "SELF-HOSTING OK: stage2.rs == stage3.rs"
 # stage1.rs was produced by the Rust compiler, stage2.rs by the self-hosted
 # one.  Equal output means the port is a drop-in replacement.
 if cmp -s stage1.rs stage2.rs; then
-  echo "DROP-IN OK: stage0 and stage1 emit identical Rust"
+  echo "DROP-IN OK: the bootstrap compiler and stage1 emit identical Rust"
 else
   echo "note: stage1.rs and stage2.rs differ ($(diff stage1.rs stage2.rs | wc -l) diff lines)"
 fi
+
+# gen.py asks the bootstrap compiler for --runtime-source.  The self-hosted
+# stage must answer it too, or the bootstrap cannot be repeated without the
+# Rust binary (BOOT=./stage2 ./build.sh).
+echo "== self-hosted runtime source =="
+rt="$(mktemp -d "${TMPDIR:-/tmp}/clj2rust-runtime.XXXXXX")"
+"$BOOT" --runtime-source > "$rt/boot.rs"
+./stage2 --runtime-source > "$rt/stage2.rs"
+if ! cmp -s "$rt/boot.rs" "$rt/stage2.rs"; then
+  echo "RUNTIME SOURCE: stage2 differs from the bootstrap runtime" >&2
+  diff -u "$rt/boot.rs" "$rt/stage2.rs" | head -40 >&2 || true
+  rm -rf "$rt"
+  exit 1
+fi
+rm -rf "$rt"
+echo "RUNTIME SOURCE OK: stage2 reproduces the embedded runtime"
 
 if [ "${SKIP_EXAMPLES:-0}" = "1" ]; then
   exit 0
@@ -65,7 +82,9 @@ done
 # A feature probe: both compilers must translate it and produce the same
 # output as the recorded .expected file.
 echo "== feature probe =="
-for bin in "$BOOT" ./stage2; do
+bins=("$BOOT")
+[ "$BOOT" -ef ./stage2 ] || bins+=(./stage2)
+for bin in "${bins[@]}"; do
   name="$(basename "$bin")"
   "$bin" tests/probe.clj -o "$tmp/probe-$name.rs"
   rustc --edition 2021 -o "$tmp/probe-$name" "$tmp/probe-$name.rs"
@@ -80,7 +99,7 @@ for bin in "$BOOT" ./stage2; do
 done
 
 echo "== mapped diagnostics and REPL =="
-for bin in "$BOOT" ./stage2; do
+for bin in "${bins[@]}"; do
   bash tests/cli.sh "$bin"
   echo "ok: CLI ($(basename "$bin"))"
 done

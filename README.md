@@ -76,13 +76,26 @@ That script:
    `rt_fns.clj` (the callable core-function table) from the bootstrap
    compiler’s embedded runtime with `gen.py`;
 2. concatenates the sources into `clj2rust.clj`;
-3. uses the Rust compiler (stage 0) to build `stage1`, then has `stage1`
-   build `stage2`, then has `stage2` build `stage3`;
+3. uses the bootstrap compiler (stage 0, the Rust binary by default) to build
+   `stage1`, then has `stage1` build `stage2`, then has `stage2` build
+   `stage3`;
 4. checks the fixed point `stage2.rs == stage3.rs`;
-5. checks that the Rust compiler and the self-hosted compiler emit
+5. checks that the bootstrap compiler and the self-hosted compiler emit
    byte-identical Rust for the compiler source (`stage1.rs == stage2.rs`);
-6. checks every example and the feature probes. A transpilation, Rust build, execution,
+6. checks that `stage2 --runtime-source` reproduces the bootstrap runtime, so
+   the self-hosted compiler can regenerate `runtime_text.clj` itself;
+7. checks every example and the feature probes. A transpilation, Rust build, execution,
    or output mismatch in any supported example fails the bootstrap.
+
+After the first bootstrap, the Rust binary is no longer needed:
+
+```sh
+BOOT=./stage2 ./build.sh
+```
+
+`gen.py` asks `$BOOT` for `--runtime-source`, and the self-hosted compiler
+implements that mode alongside the rest of the CLI. This rebuilds the whole
+chain from `stage2` alone and reaches the same fixed point.
 
 The sources are split by concern, all in plain Clojure:
 

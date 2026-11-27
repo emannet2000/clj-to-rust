@@ -1316,7 +1316,7 @@
           (recur (inc i) (assoc opts :input a))
 
           :else
-          (throw (str "unexpected argument: " a)))))))
+          (throw "only one input file is allowed"))))))
 
 (defn default-output [input]
   (cond
@@ -1360,22 +1360,24 @@
 
 (defn main []
   (try
-    (if (= ["--repl"] (argv))
-      (clj-repl repl-read repl-compile)
+    (cond
+      (= ["--runtime-source"] (argv)) (print runtime-source)
+      (= ["--repl"] (argv)) (clj-repl repl-read repl-compile)
+      :else
       (let [opts (parse-args (argv))]
-      (when (some? opts)
-        (let [input (:input opts)
-              source (if (= input "-") (stdin-slurp) (slurp input))
-              program (rust-program source input true (or (:source-map opts) (:build opts)))]
-          (if (:stdout opts)
-            (print program)
-            (let [out (if (some? (:output opts))
-                        (:output opts)
-                        (if (= input "-")
-                          (throw "use --stdout or -o when reading stdin")
-                          (default-output input)))]
-              (write-rust input source out program (:source-map opts) (:build opts))
-              (println (str "wrote " out))))))))
+        (when (some? opts)
+          (let [input (:input opts)
+                source (if (= input "-") (stdin-slurp) (slurp input))
+                program (rust-program source input true (or (:source-map opts) (:build opts)))]
+            (if (:stdout opts)
+              (print program)
+              (let [out (if (some? (:output opts))
+                          (:output opts)
+                          (if (= input "-")
+                            (throw "use --stdout or -o when reading stdin")
+                            (default-output input)))]
+                (write-rust input source out program (:source-map opts) (:build opts))
+                (println (str "wrote " out))))))))
     (catch Exception e
       (eprintln (str "clj2rust: " e))
       (exit 1))))
