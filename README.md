@@ -41,6 +41,96 @@ replaces the generated files. `--source-map` writes
 `src/main.rs.map`, and `--build` runs `cargo build` in the project directory,
 mapping diagnostics back to the Clojure source.
 
+## Leiningen-style projects
+
+The self-hosted compiler reads a Leiningen-style `project.clj`:
+
+```clojure
+(defproject hello "0.1.0"
+  :main hello.core
+  :source-paths ["src" "shared"])
+```
+
+Put `(ns hello.core)` and a `-main` function in `src/hello/core.clj`.
+The generated executable passes its command-line arguments to `-main`.
+A zero-argument `main` also works.
+
+From the project directory, use the self-hosted compiler built by
+`selfhost/build.sh`:
+
+```sh
+/path/to/clj2rust/selfhost/stage2 lein compile -o hello.rs
+```
+
+Omit `-o` to emit Rust to stdout. Use `-f path/to/project.clj` to select the
+project file. Source directories default to `["src"]` and relative paths are
+resolved from that file. The entry namespace and its local dependencies can
+come from any listed directory. Duplicate namespace files produce an error
+listing both paths. Missing namespace errors list the searched directories,
+and compiler diagnostics identify the Clojure file, namespace, and line.
+Add `:local-dependencies ["../common"]` to link a neighboring project.
+Each entry is a local project directory or a path
+to its project file, resolved relative to the declaring project. Local
+dependencies can declare their own source roots and dependencies. A shared
+dependency is loaded once, and a dependency cycle reports the project chain.
+Remote dependency resolution, plugins, and profiles remain unsupported.
+
+```sh
+/path/to/clj2rust/selfhost/stage2 lein check -f project.clj
+/path/to/clj2rust/selfhost/stage2 lein new hello-app
+```
+
+`lein check` validates Clojure compilation and prints the resolved local
+namespace-to-file mapping. A missing transitive namespace shows the requiring
+files and lines. `lein new` creates a fresh directory containing a project
+file, a `.cljc` entry point, and a local greeting namespace. Pass a second
+argument to select the directory.
+
+Generated project Rust embeds Clojure locations for stack traces on uncaught
+runtime errors. Macro expansion failures and compilation errors in generated
+forms report the macro call and definition locations.
+
+```sh
+clj2rust lein test -f project.clj
+clj2rust lein deps --tree -f project.clj
+clj2rust lein check --json -f project.clj
+clj2rust lein check --watch -f project.clj
+```
+
+- `lein test` discovers top-level `deftest` forms in `.clj` and `.cljc` files
+  under `test` or `:test-paths`. It supports the `clojure.test` forms
+  `deftest`, `is`, and `testing`. Tests compile and run in a temporary
+  workspace using `rustc` (or `RUSTC`). A failed assertion ends its test case,
+  and the runner continues with the remaining cases.
+- `lein deps --tree` prints the local project graph and marks shared projects
+  reached through more than one dependency path.
+- `lein check --json` prints a JSON object with an `ok` flag, resolved
+  `namespaces`, and `diagnostics`. Failed checks exit with status 1.
+- `lein check --watch` reruns checks on source or manifest changes in the
+  project and its local dependencies. With `--json`, it prints one JSON
+  object per check. Press Ctrl-C to stop watching.
+
+Project compilation uses source paths relative to the root project file in
+generated Rust. Matching checkouts with the same dependency layout emit
+identical Rust even when built from different absolute directories.
+
+## Portable source and exact ratios
+
+Reader conditionals support `:clj2rust` and fall back to `:default`.
+A form without either branch is skipped. Use `#?@` to splice a selected
+list or vector into an enclosing collection.
+
+```clojure
+#?(:clj2rust (def platform "Rust") :default (def platform "portable"))
+(println [1 #?@(:clj2rust [2 3] :default [4])])
+(println (+ 1/3 (/ 1 6))) ; 1/2
+```
+
+Ratios have reduced signed 64-bit numerators and positive 64-bit denominators.
+Division of exact numbers produces a ratio when the result is fractional.
+Ratio operations report overflow if the reduced result exceeds that range.
+Arithmetic with a floating-point operand produces a float.
+
 ## Rust interop
 
 Use a top-level `rust/item` to add Rust functions, imports, or other module
@@ -330,8 +420,6 @@ Known limitations of the runtime:
   the earlier single-threaded runtime.
 - `try` and `binding` bodies are Rust closures; `recur` through them uses
   a parked-argument handoff rather than a direct jump.
-- Division of two integers returns an integer when exact, otherwise a float
-  (`(/ 10 2)` is `5`).
 
 ## Transducers
 

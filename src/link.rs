@@ -34,6 +34,7 @@ const RUNTIME_LIBS: &[&str] = &[
 ];
 
 pub struct Require {
+    pub line: usize,
     pub lib: String,
     pub alias: Option<String>,
     pub refers: Vec<String>,
@@ -120,7 +121,7 @@ pub fn requires(forms: &[Form]) -> Vec<Require> {
                     K::Sym(s) => (s.clone(), &[]),
                     _ => continue,
                 };
-                let mut req = Require { lib, alias: None, refers: Vec::new(), refer_all: false };
+                let mut req = Require { line: spec.line, lib, alias: None, refers: Vec::new(), refer_all: false };
                 let mut i = 0;
                 while i + 1 < rest.len() {
                     match (&rest[i].k, &rest[i + 1].k) {
@@ -160,25 +161,50 @@ pub fn source_roots(base_dir: &Path, main_ns: Option<&str>) -> Vec<PathBuf> {
 }
 
 /// Finds a namespace's source: (path, forms).
-pub fn find_namespace(lib: &str, roots: &[PathBuf]) -> R<Option<(PathBuf, Vec<Form>)>> {
+pub fn find_namespace(lib: &str, roots: &[PathBuf], project: bool) -> R<Option<(PathBuf, Vec<Form>)>> {
     if RUNTIME_LIBS.contains(&lib) {
         return Ok(None);
     }
     let rel = lib.replace('.', "/").replace('-', "_");
+    let mut found: Option<(PathBuf, String)> = None;
     for root in roots {
         for ext in ["clj", "cljc"] {
-            let path = root.join(format!("{}.{}", rel, ext));
-            if let Ok(src) = std::fs::read_to_string(&path) {
-                let mut reader = crate::reader::Reader::new(&src);
-                let mut forms = Vec::new();
-                while let Some(f) = reader.next_form().map_err(|e| format!("{}: {}", path.display(), e))? {
-                    forms.push(f);
+            let path = root.join(format!("{rel}.{ext}"));
+            let source = match std::fs::read_to_string(&path) {
+                Ok(source) => source,
+                Err(error) if !project || error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("{} (namespace {lib}): {error}", path.display())),
+            };
+            if let Some((first, _)) = &found {
+                let same_file = std::fs::canonicalize(first).ok()
+                    .zip(std::fs::canonicalize(&path).ok())
+                    .is_some_and(|(a, b)| a == b);
+                if !same_file {
+                    return Err(format!("duplicate namespace {lib}: {} and {}", first.display(), path.display()));
                 }
-                return Ok(Some((path, forms)));
+            } else {
+                found = Some((path, source));
             }
+            if !project { break; }
         }
+        if found.is_some() && !project { break; }
     }
-    Ok(None)
+    let Some((path, source)) = found else {
+        if project {
+            let searched = roots.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ");
+            return Err(format!("missing namespace {lib}; searched: {searched}"));
+        }
+        return Ok(None);
+    };
+    let mut reader = crate::reader::Reader::new(&source);
+    let mut forms = Vec::new();
+    while let Some(form) = reader.next_form().map_err(|error| format!("{} (namespace {lib}): {error}", path.display()))? {
+        forms.push(form);
+    }
+    if project && ns_name(&forms).as_deref() != Some(lib) {
+        return Err(format!("{} (namespace {lib}): line 1: expected namespace {lib}", path.display()));
+    }
+    Ok(Some((path, forms)))
 }
 
 /// The names a namespace defines at the top level (after expansion).

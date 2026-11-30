@@ -126,11 +126,16 @@
         (rd-form :kw rest line)))
     (rd-numeric-start? tok)
     (let [n (parse-number tok)]
-      (if (nil? n)
-        (throw (str "line " line ": unsupported number " tok))
-        (if (integer? n)
-          (rd-form :int n line)
-          (rd-form :float n line))))
+      (cond
+        (integer? n) (rd-form :int n line)
+        (number? n) (rd-form :float n line)
+        :else
+        (let [[p q & more] (str/split tok #"/")
+              p (parse-number p)
+              q (parse-number q)]
+          (if (and (empty? more) (integer? p) (integer? q) (not (zero? q)))
+            (rd-form :ratio [p q] line)
+            (throw (str "line " line ": unsupported number " tok))))))
     :else (rd-form :sym tok line)))
 
 (defn rd-read [r]

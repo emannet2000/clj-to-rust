@@ -118,6 +118,7 @@ pub enum V {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Ratio(i64, i64),
     Char(char),
     Str(Rc<str>),
     Kw(Rc<str>),
@@ -224,6 +225,7 @@ pub fn hash_key(v: &V) -> u64 {
                 (3u8, f.to_bits()).hash(&mut h)
             }
         }
+        V::Ratio(p, q) => (17u8, *p, *q).hash(&mut h),
         V::Char(c) => (4u8, *c).hash(&mut h),
         V::Str(x) => (5u8, &**x).hash(&mut h),
         V::Kw(x) => (6u8, &**x).hash(&mut h),
@@ -689,9 +691,33 @@ pub struct CljThrow;
 
 thread_local! {
     static CUR_EX: RefCell<Option<V>> = RefCell::new(None);
+    static CLJ_SOURCE_STACK: RefCell<Vec<CljSourceFrame>> = const { RefCell::new(Vec::new()) };
+    static CLJ_THROW_SOURCE: RefCell<Vec<CljSourceFrame>> = const { RefCell::new(Vec::new()) };
+}
+
+type CljSourceFrame = (&'static str, &'static str, usize, usize);
+
+pub struct CljSourceGuard;
+
+impl Drop for CljSourceGuard {
+    fn drop(&mut self) {
+        CLJ_SOURCE_STACK.with(|stack| { stack.borrow_mut().pop(); });
+    }
+}
+
+pub fn clj_source(file: &'static str, namespace: &'static str, line: usize, column: usize) -> CljSourceGuard {
+    CLJ_SOURCE_STACK.with(|stack| stack.borrow_mut().push((file, namespace, line, column)));
+    CljSourceGuard
+}
+
+fn clj_print_source(frames: &[CljSourceFrame]) {
+    for (file, namespace, line, column) in frames.iter().rev().take(32) {
+        eprintln!("  at {namespace} ({file}:{line}:{column})");
+    }
 }
 
 pub fn throw_val(v: V) -> ! {
+    CLJ_SOURCE_STACK.with(|stack| CLJ_THROW_SOURCE.with(|trace| trace.borrow_mut().clone_from(&stack.borrow())));
     CUR_EX.with(|c| *c.borrow_mut() = Some(v));
     panic::panic_any(CljThrow)
 }
@@ -792,6 +818,7 @@ pub fn eq(a: &V, b: &V) -> bool {
         (V::Nil, V::Nil) => true,
         (V::Bool(x), V::Bool(y)) => x == y,
         (V::Int(x), V::Int(y)) => x == y,
+        (V::Ratio(p, q), V::Ratio(r, s)) => (p, q) == (r, s),
         (V::Int(_), V::Float(_)) | (V::Float(_), V::Int(_)) | (V::Float(_), V::Float(_)) => {
             num(a) == num(b)
         }
@@ -836,6 +863,7 @@ pub fn num(v: &V) -> f64 {
     match v {
         V::Int(i) => *i as f64,
         V::Float(f) => *f,
+        V::Ratio(p, q) => *p as f64 / *q as f64,
         _ => fail("Not a number"),
     }
 }
@@ -844,6 +872,7 @@ fn to_i64(v: &V) -> i64 {
     match v {
         V::Int(i) => *i,
         V::Float(f) => *f as i64,
+        V::Ratio(p, q) => *p / *q,
         _ => fail("Not an integer"),
     }
 }
@@ -926,6 +955,7 @@ pub fn pr(v: &V, readably: bool) -> String {
         V::Bool(b) => b.to_string(),
         V::Int(i) => i.to_string(),
         V::Float(f) => format!("{:?}", f),
+        V::Ratio(p, q) => format!("{p}/{q}"),
         V::Char(c) => {
             if readably {
                 format!("\\{}", c)
@@ -1025,6 +1055,33 @@ pub fn call(f: &V, args: &[V]) -> V {
 
 // ---- arithmetic -----------------------------------------------------------
 
+/// Constructs a reduced ratio with a positive denominator. Wide
+/// intermediates allow cancellation before checking the stored range.
+pub fn ratio(p: i128, q: i128) -> V {
+    if q == 0 {
+        fail("Divide by zero")
+    }
+    let (mut a, mut b) = (p.unsigned_abs(), q.unsigned_abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let p = p / a as i128;
+    let q = q / a as i128;
+    let (p, q) = if q < 0 { (-p, -q) } else { (p, q) };
+    let (Ok(p), Ok(q)) = (i64::try_from(p), i64::try_from(q)) else {
+        fail("exact ratio exceeds the 64-bit range")
+    };
+    if q == 1 { V::Int(p) } else { V::Ratio(p, q) }
+}
+
+fn exact_parts(value: &V) -> Option<(i128, i128)> {
+    match value {
+        V::Int(p) => Some((i128::from(*p), 1)),
+        V::Ratio(p, q) => Some((i128::from(*p), i128::from(*q))),
+        _ => None,
+    }
+}
+
 fn arith(a: &V, b: &V, op: char) -> V {
     match (a, b) {
         (V::Int(x), V::Int(y)) => V::Int(match op {
@@ -1032,6 +1089,15 @@ fn arith(a: &V, b: &V, op: char) -> V {
             '-' => x.wrapping_sub(*y),
             _ => x.wrapping_mul(*y),
         }),
+        (V::Ratio(..), V::Int(_) | V::Ratio(..)) | (V::Int(_), V::Ratio(..)) => {
+            let (p, q) = exact_parts(a).unwrap();
+            let (r, s) = exact_parts(b).unwrap();
+            match op {
+                '+' => ratio(p * s + r * q, q * s),
+                '-' => ratio(p * s - r * q, q * s),
+                _ => ratio(p * r, q * s),
+            }
+        }
         _ => {
             let x = num(a);
             let y = num(b);
@@ -1061,17 +1127,10 @@ pub fn c__ST(a: &[V]) -> V {
 
 pub fn c__SL(a: &[V]) -> V {
     let div = |x: &V, y: &V| -> V {
-        match (x, y) {
-            (V::Int(p), V::Int(q)) => {
-                if *q == 0 {
-                    fail("Divide by zero")
-                } else if p % q == 0 {
-                    V::Int(p / q)
-                } else {
-                    V::Float(*p as f64 / *q as f64)
-                }
-            }
-            _ => V::Float(num(x) / num(y)),
+        if let (Some((p, q)), Some((r, s))) = (exact_parts(x), exact_parts(y)) {
+            ratio(p * s, q * r)
+        } else {
+            V::Float(num(x) / num(y))
         }
     };
     if a.len() == 1 {
@@ -1088,33 +1147,46 @@ pub fn c_dec(a: &[V]) -> V {
     arith(&a[0], &V::Int(1), '-')
 }
 
-pub fn c_quot(a: &[V]) -> V {
-    let q = to_i64(&a[1]);
-    if q == 0 {
+fn exact_quotient(a: &[V]) -> Option<(i128, i128, i128)> {
+    let (p, q) = exact_parts(&a[0])?;
+    let (r, s) = exact_parts(&a[1])?;
+    if r == 0 {
         fail("Divide by zero")
     }
+    Some((p * s, q * r, q * s))
+}
+
+pub fn c_quot(a: &[V]) -> V {
+    if let Some((p, q, _)) = exact_quotient(a) {
+        return ratio(p / q, 1);
+    }
+    let q = to_i64(&a[1]);
+    if q == 0 { fail("Divide by zero") }
     V::Int(to_i64(&a[0]) / q)
 }
 
 pub fn c_rem(a: &[V]) -> V {
-    let q = to_i64(&a[1]);
-    if q == 0 {
-        fail("Divide by zero")
+    if let Some((p, q, denominator)) = exact_quotient(a) {
+        return ratio(p % q, denominator);
     }
+    let q = to_i64(&a[1]);
+    if q == 0 { fail("Divide by zero") }
     V::Int(to_i64(&a[0]) % q)
 }
 
 pub fn c_mod(a: &[V]) -> V {
-    let q = to_i64(&a[1]);
-    if q == 0 {
-        fail("Divide by zero")
+    if let Some((p, q, denominator)) = exact_quotient(a) {
+        return ratio((p % q).rem_euclid(q), denominator);
     }
+    let q = to_i64(&a[1]);
+    if q == 0 { fail("Divide by zero") }
     V::Int(to_i64(&a[0]).rem_euclid(q))
 }
 
 pub fn c_abs(a: &[V]) -> V {
     match &a[0] {
         V::Int(i) => V::Int(i.abs()),
+        V::Ratio(p, q) => ratio(i128::from(*p).abs(), i128::from(*q)),
         v => V::Float(num(v).abs()),
     }
 }
@@ -1122,7 +1194,7 @@ pub fn c_abs(a: &[V]) -> V {
 fn pick(a: &[V], want: Ordering) -> V {
     let mut best = a[0].clone();
     for x in &a[1..] {
-        if num(x).partial_cmp(&num(&best)) == Some(want) {
+        if compare(x, &best) == want {
             best = x.clone();
         }
     }
@@ -1164,7 +1236,13 @@ fn compare(a: &V, b: &V) -> Ordering {
         (V::Str(x), V::Str(y)) => x.cmp(y),
         (V::Kw(x), V::Kw(y)) | (V::Sym(x), V::Sym(y)) => x.cmp(y),
         (V::Char(x), V::Char(y)) => x.cmp(y),
-        _ => num(a).partial_cmp(&num(b)).unwrap_or(Ordering::Equal),
+        _ => {
+            if let (Some((p, q)), Some((r, s))) = (exact_parts(a), exact_parts(b)) {
+                (p * s).cmp(&(r * q))
+            } else {
+                num(a).partial_cmp(&num(b)).unwrap_or(Ordering::Equal)
+            }
+        }
     }
 }
 
@@ -1223,7 +1301,25 @@ pub fn c_false_Q(a: &[V]) -> V {
 }
 
 pub fn c_number_Q(a: &[V]) -> V {
-    V::Bool(matches!(a[0], V::Int(_) | V::Float(_)))
+    V::Bool(matches!(a[0], V::Int(_) | V::Float(_) | V::Ratio(..)))
+}
+
+pub fn c_ratio_Q(a: &[V]) -> V {
+    V::Bool(matches!(a[0], V::Ratio(..)))
+}
+
+pub fn c_numerator(a: &[V]) -> V {
+    match a[0] {
+        V::Ratio(p, _) => V::Int(p),
+        _ => fail("numerator expects a ratio"),
+    }
+}
+
+pub fn c_denominator(a: &[V]) -> V {
+    match a[0] {
+        V::Ratio(_, q) => V::Int(q),
+        _ => fail("denominator expects a ratio"),
+    }
 }
 
 pub fn c_integer_Q(a: &[V]) -> V {
@@ -2691,6 +2787,7 @@ pub fn quiet_clj_panics() {
     panic::set_hook(Box::new(|info| {
         if info.payload().downcast_ref::<CljThrow>().is_none() {
             eprintln!("{}", info);
+            CLJ_SOURCE_STACK.with(|stack| clj_print_source(&stack.borrow()));
         }
     }));
 }
@@ -2704,6 +2801,7 @@ fn clj_run_main(body: fn(), repl: bool) {
         if p.is::<CljThrow>() {
             let _ = std::io::stdout().flush();
             eprintln!("Uncaught exception: {}", disp(&take_ex()));
+            CLJ_THROW_SOURCE.with(|trace| clj_print_source(&trace.borrow()));
             if repl && std::env::var_os("CLJ2RUST_REPL_REDEFINE").is_none() {
                 clj_commit_repl_state();
             }
@@ -3269,6 +3367,7 @@ fn clj_form_value(form: &crate::reader::Form) -> V {
         K::Bool(v) => ("bool", V::Bool(*v)),
         K::Int(v) => ("int", V::Int(*v)),
         K::Float(v) => ("float", V::Float(*v)),
+        K::Ratio(p, q) => ("ratio", vecv(vec![V::Int(*p), V::Int(*q)])),
         K::Str(v) => ("str", s(v)),
         K::Char(v) => ("char", s(&v.to_string())),
         K::Kw(v) => ("kw", s(v)),
@@ -3291,38 +3390,280 @@ fn clj_form_value(form: &crate::reader::Form) -> V {
     ])
 }
 
+fn clj_read_forms(source: &str) -> Result<Vec<crate::reader::Form>, String> {
+    let mut reader = crate::reader::Reader::new(source);
+    let mut forms = Vec::new();
+    while let Some(form) = reader.next_form()? {
+        forms.push(form);
+    }
+    Ok(forms)
+}
+
+fn clj_source_roots(value: &V) -> Vec<std::path::PathBuf> {
+    items(value).iter().map(|root| std::path::PathBuf::from(disp(root))).collect()
+}
+
+pub fn c_project_source_path(args: &[V]) -> V {
+    let source = std::fs::canonicalize(disp(&args[0]));
+    let root = std::fs::canonicalize(disp(&args[1]));
+    let (Ok(source), Ok(root)) = (source, root) else { return args[0].clone() };
+    let root = root.parent().unwrap_or(&root);
+    let mut source_parts = source.components().peekable();
+    let mut root_parts = root.components().peekable();
+    while source_parts.peek().is_some() && source_parts.peek() == root_parts.peek() {
+        source_parts.next();
+        root_parts.next();
+    }
+    let mut relative = std::path::PathBuf::new();
+    for _ in root_parts { relative.push(".."); }
+    for part in source_parts { relative.push(part.as_os_str()); }
+    s(&relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
+fn clj_project_files(path: &std::path::Path, scan: bool, files: &mut std::collections::BTreeSet<std::path::PathBuf>) -> std::io::Result<()> {
+    if path.is_dir() && scan {
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_dir() && !matches!(name.to_str(), Some(".git" | "target")) {
+                clj_project_files(&entry.path(), true, files)?;
+            } else if matches!(entry.path().extension().and_then(|x| x.to_str()), Some("clj" | "cljc")) {
+                files.insert(entry.path());
+            }
+        }
+    } else if path.is_file() {
+        files.insert(path.to_path_buf());
+    }
+    Ok(())
+}
+
+pub fn c_project_snapshot(args: &[V]) -> V {
+    use std::hash::{Hash, Hasher};
+    let mut files = std::collections::BTreeSet::new();
+    for value in items(&args[0]) {
+        let path = std::path::PathBuf::from(disp(&value));
+        let _ = clj_project_files(&path, true, &mut files);
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for file in files {
+        file.hash(&mut hash);
+        std::fs::read(file).ok().hash(&mut hash);
+    }
+    V::Int(hash.finish() as i64)
+}
+
+pub fn c_project_pause(_args: &[V]) -> V {
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    V::Nil
+}
+
+fn clj_json_value(value: &V) -> String {
+    match value {
+        V::Nil => "null".into(),
+        V::Bool(value) => value.to_string(),
+        V::Int(value) => value.to_string(),
+        V::Str(value) => clj_json_string(value),
+        V::Vector(values) => format!("[{}]", values.iter().map(clj_json_value).collect::<Vec<_>>().join(",")),
+        V::Map(values) => format!("{{{}}}", values.iter().map(|(key, value)| {
+            let key = match key { V::Kw(key) => key.to_string(), _ => disp(key) };
+            format!("{}:{}", clj_json_string(&key), clj_json_value(value))
+        }).collect::<Vec<_>>().join(",")),
+        _ => fail("unsupported JSON value"),
+    }
+}
+
+pub fn c_project_json(args: &[V]) -> V {
+    s(&clj_json_value(&args[0]))
+}
+
+pub fn c_project_diagnostic(args: &[V]) -> V {
+    let message = disp(&args[0]);
+    let mut fields = vec![kw("severity"), s("error"), kw("message"), s(&message)];
+    if let Some((location, rest)) = message.lines().next().unwrap_or("").split_once(": line ") {
+        let (file, namespace) = location.split_once(" (namespace ").map_or((location, None), |(file, ns)| {
+            (file, ns.strip_suffix(')'))
+        });
+        fields.extend([kw("file"), s(file)]);
+        if let Some(namespace) = namespace { fields.extend([kw("namespace"), s(namespace)]); }
+        if let Some(line) = rest.split(':').next().and_then(|line| line.parse::<i64>().ok()) {
+            fields.extend([kw("line"), V::Int(line)]);
+        }
+    }
+    mapv(fields)
+}
+
+pub fn c_project_test_specs(args: &[V]) -> V {
+    use crate::reader::K;
+    let mut files = std::collections::BTreeSet::new();
+    for path in clj_source_roots(&args[0]) {
+        clj_project_files(&path, true, &mut files)
+            .unwrap_or_else(|error| fail(&format!("{}: {error}", path.display())));
+    }
+    let mut specs = Vec::new();
+    for path in files {
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| fail(&format!("{}: {error}", path.display())));
+        let forms = clj_read_forms(&source)
+            .unwrap_or_else(|error| fail(&format!("{}: {error}", path.display())));
+        let mut tests = Vec::new();
+        for form in &forms {
+            if let K::List(parts) = &form.k {
+                if matches!(parts.first().map(|x| &x.k), Some(K::Sym(head)) if head.rsplit('/').next() == Some("deftest")) {
+                    match parts.get(1).map(|x| &x.k) {
+                        Some(K::Sym(name)) if !name.contains('/') => tests.push(s(name)),
+                        _ => fail(&format!("{}: line {}: deftest needs a test name", path.display(), form.line)),
+                    }
+                }
+            }
+        }
+        if !tests.is_empty() {
+            let namespace = crate::link::ns_name(&forms)
+                .unwrap_or_else(|| fail(&format!("{}: tests require an ns form", path.display())));
+            specs.push(vecv(vec![s(&namespace), vecv(tests)]));
+        }
+    }
+    vecv(specs)
+}
+
+pub fn c_project_test_workspace(args: &[V]) -> V {
+    let directory = ReplDirectory::create().unwrap_or_else(|error| fail(&error.to_string()));
+    let namespace = directory.0.join("clojure");
+    std::fs::create_dir(&namespace).unwrap_or_else(|error| fail(&error.to_string()));
+    std::fs::write(namespace.join("test.clj"), disp(&args[0]))
+        .unwrap_or_else(|error| fail(&error.to_string()));
+    call(&args[1], &[s(&directory.0.to_string_lossy())])
+}
+
+pub fn c_project_test_case(args: &[V]) -> V {
+    match catch_clj(|| call(&args[1], &[])) {
+        Ok(_) => {
+            println!("ok {}", disp(&args[0]));
+            V::Bool(true)
+        }
+        Err(error) => {
+            eprintln!("FAIL {}: {}", disp(&args[0]), disp(&error));
+            CLJ_THROW_SOURCE.with(|trace| clj_print_source(&trace.borrow()));
+            V::Bool(false)
+        }
+    }
+}
+
+pub fn c_project_test_run(args: &[V]) -> V {
+    let path = std::path::PathBuf::from(disp(&args[0]));
+    let rust = path.join("tests.rs");
+    let executable = path.join(format!("tests{}", std::env::consts::EXE_SUFFIX));
+    let manifest = std::fs::canonicalize(disp(&args[1])).unwrap_or_else(|error| fail(&error.to_string()));
+    let program = disp(&args[2]);
+    std::fs::write(&rust, &program).unwrap_or_else(|error| fail(&error.to_string()));
+    if !clj_rustc(&rust, &executable, "", "", &program, &[]).unwrap_or_else(|error| fail(&error)) {
+        fail("could not compile project tests");
+    }
+    let status = std::process::Command::new(executable)
+        .current_dir(manifest.parent().unwrap_or(&manifest))
+        .status()
+        .unwrap_or_else(|error| fail(&error.to_string()));
+    V::Int(i64::from(status.code().unwrap_or(1)))
+}
+
+pub fn c_project_manifest(args: &[V]) -> V {
+    let input = disp(&args[0]);
+    let path = std::path::PathBuf::from(&input);
+    let manifest = if path.is_dir() { path.join("project.clj") } else { path };
+    let identity = std::fs::canonicalize(&manifest)
+        .unwrap_or_else(|error| fail(&format!("{}: {error}", manifest.display())));
+    if !identity.is_file() {
+        fail(&format!("{}: expected a project file", manifest.display()));
+    }
+    vecv(vec![s(&manifest.to_string_lossy()), s(&identity.to_string_lossy())])
+}
+
+pub fn c_project_scaffold(args: &[V]) -> V {
+    let directory = std::path::PathBuf::from(disp(&args[0]));
+    let namespace = disp(&args[1]);
+    let relative = std::path::Path::new(&namespace);
+    if !relative.starts_with("src") || relative.components().count() != 2
+        || !relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+        fail("invalid scaffold namespace path");
+    }
+    std::fs::create_dir(&directory)
+        .unwrap_or_else(|error| fail(&format!("{}: {error}", directory.display())));
+    let source = directory.join(relative);
+    let files = [
+        (directory.join("project.clj"), disp(&args[2])),
+        (source.join("core.cljc"), disp(&args[3])),
+        (source.join("greeting.cljc"), disp(&args[4])),
+    ];
+    let mut created = Vec::new();
+    let result = (|| -> std::io::Result<()> {
+        std::fs::create_dir(directory.join("src"))?;
+        std::fs::create_dir(&source)?;
+        for (path, content) in &files {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            created.push(path);
+            file.write_all(content.as_bytes())?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for path in created { let _ = std::fs::remove_file(path); }
+        let _ = std::fs::remove_dir(&source);
+        let _ = std::fs::remove_dir(directory.join("src"));
+        let _ = std::fs::remove_dir(&directory);
+        fail(&format!("{}: {error}", directory.display()));
+    }
+    V::Nil
+}
+
+pub fn c_project_entry(args: &[V]) -> V {
+    let namespace = disp(&args[0]);
+    let roots = clj_source_roots(&args[1]);
+    match crate::link::find_namespace(&namespace, &roots, true) {
+        Ok(Some((path, _))) => s(&path.to_string_lossy()),
+        Ok(None) => fail("a built-in namespace cannot be the project entry"),
+        Err(error) => fail(&error),
+    }
+}
+
 pub fn c_expand_macros(args: &[V]) -> V {
     let source = pr(&args[0], false);
     let input = pr(&args[1], false);
-    let base = std::path::Path::new(&input).parent()
+    let path = std::path::Path::new(&input);
+    let base = path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    let mut reader = crate::reader::Reader::new(&source);
-    let mut forms = Vec::new();
-    loop {
-        match reader.next_form() {
-            Ok(Some(form)) => forms.push(form),
-            Ok(None) => break,
-            Err(error) => fail(&error),
+    let project_roots = args.get(4).filter(|roots| !matches!(roots, V::Nil));
+    let forms = clj_read_forms(&source).unwrap_or_else(|error| fail(&error));
+    let (forms, locations) = match project_roots {
+        Some(roots) => crate::macros::expand_with_locations(forms, clj_source_roots(roots), Some(path)),
+        None => crate::macros::expand_program(forms, base).map(|forms| (forms, Vec::new())),
+    }.unwrap_or_else(|error| fail(&error));
+    let live = args.get(2).is_some_and(truthy)
+        .then(|| crate::dce::reachable_functions(&forms, args.get(3).is_none_or(truthy)));
+    vecv(forms.iter().enumerate().map(|(index, form)| {
+        let mut value = clj_form_value(form);
+        if let Some(location) = locations.get(index) {
+            value = c_assoc(&[
+                value, kw("file"), s(&location.file.to_string_lossy()),
+                kw("namespace"), s(&location.namespace),
+            ]);
+            let mut traces = std::collections::BTreeMap::<_, Vec<V>>::new();
+            for trace in &location.macro_traces {
+                traces.entry((trace.line, trace.column)).or_default().push(s(&trace.note));
+            }
+            if !traces.is_empty() {
+                let traces = traces.into_iter().map(|((line, column), notes)| {
+                    (vecv(vec![V::Int(line as i64), V::Int(column as i64)]), vecv(notes))
+                }).collect();
+                value = c_assoc(&[value, kw("macro-traces"), map_from_pairs(traces)]);
+            }
         }
-    }
-    match crate::macros::expand_program(forms, base) {
-        Ok(forms) => {
-            let live = args.get(2).is_some_and(truthy)
-                .then(|| crate::dce::reachable_functions(&forms, args.get(3).is_none_or(truthy)));
-            vecv(forms.iter().map(|form| {
-                let value = clj_form_value(form);
-                if live.as_ref().is_some_and(|names| {
-                    crate::dce::function_name(form).is_some_and(|name| !names.contains(name))
-                }) {
-                    c_assoc(&[value, kw("dead-function?"), V::Bool(true)])
-                } else {
-                    value
-                }
-            }).collect())
+        if live.as_ref().is_some_and(|names| {
+            crate::dce::function_name(form).is_some_and(|name| !names.contains(name))
+        }) {
+            value = c_assoc(&[value, kw("dead-function?"), V::Bool(true)]);
         }
-        Err(error) => fail(&error),
-    }
+        value
+    }).collect())
 }
 
 type CljGlobals = std::collections::BTreeMap<String, V>;
@@ -3411,6 +3752,11 @@ fn clj_write_value(bytes: &mut Vec<u8>, cells: &mut CljCellIds, value: &V) -> bo
             bytes.push(b'd');
             bytes.extend_from_slice(&value.to_le_bytes());
         }
+        V::Ratio(p, q) => {
+            bytes.push(b'Q');
+            bytes.extend_from_slice(&p.to_le_bytes());
+            bytes.extend_from_slice(&q.to_le_bytes());
+        }
         V::Char(value) => {
             bytes.push(b'c');
             bytes.extend_from_slice(&(*value as u64).to_le_bytes());
@@ -3480,6 +3826,12 @@ fn clj_read_value(bytes: &mut &[u8], cells: &mut Vec<V>) -> Option<V> {
         b'f' => V::Bool(false),
         b'i' => V::Int(i64::from_le_bytes(clj_read_word(bytes)?)),
         b'd' => V::Float(f64::from_le_bytes(clj_read_word(bytes)?)),
+        b'Q' => {
+            let p = i64::from_le_bytes(clj_read_word(bytes)?);
+            let q = i64::from_le_bytes(clj_read_word(bytes)?);
+            if q <= 1 { return None; }
+            ratio(i128::from(p), i128::from(q))
+        }
         b'c' => V::Char(char::from_u32(u32::try_from(u64::from_le_bytes(clj_read_word(bytes)?)).ok()?)?),
         b's' => s(&clj_read_string(bytes)?),
         b'k' => kw(&clj_read_string(bytes)?),
@@ -4055,6 +4407,7 @@ fn type_keys(v: &V) -> Vec<String> {
         V::Bool(_) => vec!["bool", "Boolean"],
         V::Int(_) => vec!["int", "Integer", "Long", "num", "Number"],
         V::Float(_) => vec!["double", "Double", "num", "Number"],
+        V::Ratio(..) => vec!["ratio", "num", "Number"],
         V::Char(_) => vec!["Character", "char"],
         V::Str(_) => vec!["String", "string"],
         V::Kw(_) => vec!["Keyword"],

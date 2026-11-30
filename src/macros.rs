@@ -26,6 +26,8 @@ type Arity = (Vec<Form>, Vec<Form>);
 thread_local! {
     static GLOBALS: RefCell<HashMap<String, V>> = RefCell::new(HashMap::new());
     static MACROS: RefCell<HashMap<String, V>> = RefCell::new(HashMap::new());
+    static MACRO_DEFINITIONS: RefCell<HashMap<String, (PathBuf, usize)>> = RefCell::new(HashMap::new());
+    static MACRO_TRACES: RefCell<Vec<MacroTrace>> = const { RefCell::new(Vec::new()) };
     static GENSYM_N: Cell<usize> = Cell::new(0);
 }
 
@@ -51,6 +53,7 @@ fn literal(f: &Form) -> Option<V> {
         K::Bool(b) => V::Bool(*b),
         K::Int(i) => V::Int(*i),
         K::Float(x) => V::Float(*x),
+        K::Ratio(p, q) => crate::rt::ratio(i128::from(*p), i128::from(*q)),
         K::Str(s) => rt::s(s),
         K::Char(c) => V::Char(*c),
         K::Kw(k) => rt::kw(k),
@@ -86,6 +89,7 @@ fn value_to_form(v: &V, line: usize, column: usize) -> R<Form> {
         V::Bool(b) => K::Bool(*b),
         V::Int(i) => K::Int(*i),
         V::Float(x) => K::Float(*x),
+        V::Ratio(p, q) => K::Ratio(*p, *q),
         V::Char(c) => K::Char(*c),
         V::Str(s) => K::Str(s.to_string()),
         V::Kw(k) => K::Kw(k.to_string()),
@@ -712,7 +716,7 @@ fn sq_items(xs: &[Form], env: &Env, gs: &mut HashMap<String, String>) -> R<Vec<V
 
 /// Registers the macros and helper functions of one namespace's forms.
 /// `prefix` is the alias (e.g. "m") under which macros are also reachable.
-fn register(forms: &[Form], alias: Option<&str>) -> R<()> {
+fn register(forms: &[Form], alias: Option<&str>, path: &Path) -> R<()> {
     for f in forms {
         let K::List(xs) = &f.k else { continue };
         let head = xs.first().and_then(sym_name);
@@ -723,6 +727,14 @@ fn register(forms: &[Form], alias: Option<&str>) -> R<()> {
                 };
                 let arities = parse_arities(f, &xs[2..])?;
                 let m = make_fn(arities, Vec::new());
+                MACRO_DEFINITIONS.with(|definitions| {
+                    let mut definitions = definitions.borrow_mut();
+                    let origin = (path.to_path_buf(), f.line);
+                    definitions.insert(name.to_string(), origin.clone());
+                    if let Some(alias) = alias {
+                        definitions.insert(format!("{alias}/{name}"), origin);
+                    }
+                });
                 MACROS.with(|mm| {
                     let mut mm = mm.borrow_mut();
                     mm.insert(name.to_string(), m.clone());
@@ -746,6 +758,29 @@ fn register(forms: &[Form], alias: Option<&str>) -> R<()> {
     Ok(())
 }
 
+// The test shim only changes the outer form. Keep the original body forms so
+// an assertion inside a multiline deftest or testing block retains its line.
+fn test_body_form(f: &Form, name: &str, parts: &[Form], definition: &Path) -> Option<Form> {
+    let workspace = definition.parent()?.parent()?;
+    if !definition.ends_with("clojure/test.clj")
+        || !workspace.file_name()?.to_str()?.starts_with("clj2rust-repl-")
+    {
+        return None;
+    }
+    let at = |k| Form { k, line: f.line, column: f.column };
+    let mut items = match name.rsplit('/').next()? {
+        "deftest" if matches!(parts.get(1).map(|x| &x.k), Some(K::Sym(_))) => vec![
+            at(K::Sym("defn".into())),
+            parts[1].clone(),
+            at(K::Vector(Vec::new())),
+        ],
+        "testing" if parts.len() >= 2 => vec![at(K::Sym("do".into()))],
+        _ => return None,
+    };
+    items.extend_from_slice(&parts[2..]);
+    Some(at(K::List(items)))
+}
+
 /// Expands macro calls in one form, recursively.
 fn expand(f: &Form) -> R<Form> {
     let k = match &f.k {
@@ -755,10 +790,33 @@ fn expand(f: &Form) -> R<Form> {
                     return Ok(f.clone());
                 }
                 if let Some(m) = MACROS.with(|mm| mm.borrow().get(name).cloned()) {
+                    let preserved = MACRO_DEFINITIONS.with(|definitions| {
+                        let definitions = definitions.borrow();
+                        let (path, _) = definitions.get(name)?;
+                        test_body_form(f, name, xs, path)
+                    });
+                    if let Some(preserved) = preserved {
+                        return expand(&preserved);
+                    }
+                    let note = MACRO_DEFINITIONS.with(|definitions| {
+                        definitions.borrow().get(name).filter(|(path, _)| !path.as_os_str().is_empty()).map(|(path, line)| {
+                            format!("macro {name} called at line {}:{}; defined at {}:{line}",
+                                    f.line, f.column, path.display())
+                        })
+                    });
+                    if let Some(note) = &note {
+                        MACRO_TRACES.with(|traces| traces.borrow_mut().push(MacroTrace {
+                            line: f.line, column: f.column, note: note.clone(),
+                        }));
+                    }
                     let argv: Vec<V> = xs[1..].iter().map(quote_data).collect();
-                    let out = call_catching(&m, &argv, f.line, name)?;
-                    let expanded = value_to_form(&out, f.line, f.column)?;
-                    return expand(&expanded);
+                    return call_catching(&m, &argv, f.line, name)
+                        .and_then(|out| value_to_form(&out, f.line, f.column))
+                        .and_then(|expanded| expand(&expanded))
+                        .map_err(|error| match note {
+                            Some(note) => format!("{error}\n  {note}"),
+                            None => error,
+                        });
                 }
                 if let Some(expanded) = crate::desugar::builtin(f, name, xs)? {
                     return expand(&expanded);
@@ -788,50 +846,96 @@ fn expand_all(xs: &[Form]) -> R<Vec<Form>> {
 /// program. `defmacro` forms are removed from the result. Required
 /// namespaces with a source file are linked in first (see link.rs).
 pub fn expand_program(forms: Vec<Form>, base_dir: &Path) -> R<Vec<Form>> {
-    let forms = link::resolve_keywords(&forms)?;
+    let roots = link::source_roots(base_dir, link::ns_name(&forms).as_deref());
+    Ok(expand_with_locations(forms, roots, None)?.0)
+}
+
+#[derive(Clone)]
+pub struct MacroTrace {
+    pub line: usize,
+    pub column: usize,
+    pub note: String,
+}
+
+pub struct SourceLocation {
+    pub file: PathBuf,
+    pub namespace: String,
+    pub macro_traces: Vec<MacroTrace>,
+}
+
+pub fn expand_with_locations(
+    forms: Vec<Form>, roots: Vec<PathBuf>, project_input: Option<&Path>,
+) -> R<(Vec<Form>, Vec<SourceLocation>)> {
+    let main_ns = link::ns_name(&forms);
+    let project = project_input.is_some();
+    let input = project_input.unwrap_or_else(|| Path::new(""));
+    let namespace = main_ns.as_deref().unwrap_or("user");
+    let context = |error| project_error(project, input, namespace, error);
+    let forms = link::resolve_keywords(&forms).map_err(context)?;
     GLOBALS.with(|g| g.borrow_mut().clear());
     MACROS.with(|m| m.borrow_mut().clear());
+    MACRO_DEFINITIONS.with(|m| m.borrow_mut().clear());
     GENSYM_N.with(|n| n.set(0));
 
-    let main_ns = link::ns_name(&forms);
     let mut linker = Linker {
-        roots: link::source_roots(base_dir, main_ns.as_deref()),
+        roots,
+        project,
+        locations: Vec::new(),
         done: HashSet::new(),
         exports: HashMap::new(),
         out: Vec::new(),
     };
     let reqs = link::requires(&forms);
-    linker.require_all(&reqs)?;
+    linker.require_all(&reqs, input, namespace)?;
 
-    register(&forms, None)?;
+    register(&forms, None, input).map_err(context)?;
     crate::desugar::start_program(&forms);
-    let expanded = expand_namespace(&forms)?;
+    let (expanded, traces) = expand_namespace(&forms).map_err(context)?;
     let map = link::renames(None, &reqs, &linker.exports);
     let mut out = linker.out;
+    if project {
+        linker.locations.extend(traces.into_iter().map(|macro_traces| SourceLocation {
+            file: input.to_path_buf(), namespace: namespace.to_string(), macro_traces,
+        }));
+    }
     if map.is_empty() {
         out.extend(expanded);
     } else {
         let r = link::Renamer { map: &map, cells: None };
         out.extend(expanded.iter().map(|f| r.form(f, &HashSet::new())));
     }
-    Ok(out)
+    Ok((out, linker.locations))
 }
 
-fn expand_namespace(forms: &[Form]) -> R<Vec<Form>> {
+fn project_error(project: bool, path: &Path, namespace: &str, error: String) -> String {
+    if project {
+        format!("{} (namespace {namespace}): {error}", path.display())
+    } else {
+        error
+    }
+}
+
+fn expand_namespace(forms: &[Form]) -> R<(Vec<Form>, Vec<Vec<MacroTrace>>)> {
     let mut out = Vec::new();
+    let mut origins = Vec::new();
     for f in forms {
         if let K::List(xs) = &f.k {
             if xs.first().and_then(sym_name) == Some("defmacro") {
                 continue;
             }
         }
+        MACRO_TRACES.with(|traces| traces.borrow_mut().clear());
         splice_top_level(expand(f)?, &mut out);
+        let traces = MACRO_TRACES.with(|traces| std::mem::take(&mut *traces.borrow_mut()));
+        origins.resize(out.len(), traces);
     }
-    Ok(out)
+    Ok((out, origins))
 }
 
 struct Linker {
     roots: Vec<PathBuf>,
+    project: bool,
+    locations: Vec<SourceLocation>,
     /// Namespaces linked or being linked (a cycle is cut there).
     done: HashSet<String>,
     exports: HashMap<String, Vec<String>>,
@@ -839,13 +943,33 @@ struct Linker {
 }
 
 impl Linker {
-    fn require_all(&mut self, reqs: &[link::Require]) -> R<()> {
+    fn require_all(&mut self, reqs: &[link::Require], path: &Path, namespace: &str) -> R<()> {
         for r in reqs {
-            let Some((path, forms)) = link::find_namespace(&r.lib, &self.roots)? else { continue };
-            let forms = link::resolve_keywords(&forms).map_err(|e| format!("{}: {}", path.display(), e))?;
-            self.link(&r.lib, &path, &forms)?;
+            let lookup = link::find_namespace(&r.lib, &self.roots, self.project)
+                .map_err(|error| {
+                    if self.project {
+                        project_error(true, path, namespace, format!("line {}: {error}", r.line))
+                    } else {
+                        error
+                    }
+                })?;
+            let Some((source_path, forms)) = lookup else { continue };
+            let forms = link::resolve_keywords(&forms).map_err(|error| {
+                if self.project {
+                    project_error(true, &source_path, &r.lib, error)
+                } else {
+                    format!("{}: {}", source_path.display(), error)
+                }
+            })?;
+            self.link(&r.lib, &source_path, &forms).map_err(|error| {
+                if self.project {
+                    format!("{error}\n  required by {namespace} ({}:{})", path.display(), r.line)
+                } else {
+                    error
+                }
+            })?;
             // The library's macros, usable as name and alias/name.
-            register(&forms, r.alias.as_deref())?;
+            register(&forms, r.alias.as_deref(), &source_path).map_err(|error| project_error(self.project, &source_path, &r.lib, error))?;
         }
         Ok(())
     }
@@ -855,15 +979,26 @@ impl Linker {
             return Ok(());
         }
         let reqs = link::requires(forms);
-        self.require_all(&reqs)?;
-        register(forms, None)?;
+        self.require_all(&reqs, path, lib)?;
+        register(forms, None, path).map_err(|error| project_error(self.project, path, lib, error))?;
         crate::desugar::start_program(forms);
-        let in_file = |e: String| format!("{}: {}", path.display(), e);
-        let expanded = expand_namespace(forms).map_err(in_file)?;
+        let in_file = |error| {
+            if self.project {
+                project_error(true, path, lib, error)
+            } else {
+                format!("{}: {}", path.display(), error)
+            }
+        };
+        let (expanded, traces) = expand_namespace(forms).map_err(in_file)?;
         let names = link::defined_names(&expanded);
         let map = link::renames(Some((lib, &names)), &reqs, &self.exports);
         let r = link::Renamer { map: &map, cells: None };
-        for f in &expanded {
+        for (f, macro_traces) in expanded.iter().zip(traces) {
+            if self.project {
+                self.locations.push(SourceLocation {
+                    file: path.to_path_buf(), namespace: lib.to_string(), macro_traces,
+                });
+            }
             let K::List(xs) = &f.k else {
                 self.out.push(r.form(f, &HashSet::new()));
                 continue;

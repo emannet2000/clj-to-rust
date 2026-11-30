@@ -3,8 +3,18 @@
 ;; This is a Clojure port of src/compiler.rs, written in the subset that
 ;; clj2rust itself supports, so the transpiler can compile itself.
 
+(def ^:dynamic *cf-source* nil)
+(def ^:dynamic *cf-form-origin* nil)
+
+(defn cf-in-source [f compile-form]
+  (binding [*cf-source* (when (:file f) (str (:file f) " (namespace " (:namespace f) "): "))
+            *cf-form-origin* f]
+    (compile-form)))
+
 (defn cf-err [f msg]
-  (throw (str "line " (:line f) ": " msg)))
+  (let [frames (get (:macro-traces *cf-form-origin*) [(:line f) (get f :column 1)])]
+    (throw (str *cf-source* "line " (:line f) ": " msg
+                (apply str (map (fn [frame] (str "\n  " frame)) frames))))))
 
 (defn cf-form [k v line]
   {:k k :v v :line line})
@@ -82,7 +92,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Program
 
-(spec/def ::k #{:nil :bool :int :float :str :char :kw :sym :list :vector
+(spec/def ::k #{:nil :bool :int :float :ratio :str :char :kw :sym :list :vector
                 :map :set :fnlit :quote :deref :syntax-quote :unquote :unquote-splice})
 (spec/def ::v any?)
 (spec/def ::line (spec/and int? pos?))
@@ -96,6 +106,7 @@
       :bool (boolean? value)
       :int (int? value)
       :float (number? value)
+      :ratio (and (vector? value) (= 2 (count value)) (every? integer? value))
       (:str :char :kw :sym) (string? value)
       (:list :vector :set :fnlit) (vector? value)
       :map (and (vector? value) (even? (count value)))
@@ -110,42 +121,52 @@
 
 (defn cf-compile-program [st forms invoke-main?]
   (doseq [f forms]
-    (when-not (spec/valid? ::form f)
-      (cf-err f (str "invalid compiler form\n" (spec/explain-str ::form f))))
-    (when (= :list (:k f))
-      (let [xs (:v f)
-            h (cf-sym-name (first xs))]
-        (case h
-          "ns" (cf-read-ns st f xs)
-          ("def" "defonce")
-          (when-let [n (cf-sym-name (get xs 1))]
-            (swap! st assoc-in [:defs n] :var))
-          ("defn" "defn-")
-          (when-let [n (cf-sym-name (get xs 1))]
-            (swap! st assoc-in [:defs n] :fn))
-          "defmacro" nil
-          nil))))
+    (cf-in-source f (fn []
+        (when-not (spec/valid? ::form f)
+          (cf-err f (str "invalid compiler form\n" (spec/explain-str ::form f))))
+        (when (= :list (:k f))
+          (let [xs (:v f)
+                h (cf-sym-name (first xs))]
+            (case h
+              "ns" (cf-read-ns st f xs)
+              ("def" "defonce")
+              (when-let [n (cf-sym-name (get xs 1))]
+                (swap! st assoc-in [:defs n] :var))
+              ("defn" "defn-")
+              (when-let [n (cf-sym-name (get xs 1))]
+                (swap! st assoc-in [:defs n] :fn))
+              "defmacro" nil
+              nil))))))
   (let [items (atom [])
         main-stmts (atom [])]
     (doseq [f forms]
-      (let [xs (if (= :list (:k f)) (:v f) [])
-            h (cf-sym-name (first xs))]
-        (case h
-          "ns" nil
-          "defmacro" nil
-          "rust/item"
-          (let [code (get xs 1)]
-            (when-not (and (= 2 (count xs)) (= :str (:k code)))
-              (cf-err f "rust/item needs one literal Rust string"))
-            (swap! items conj (cf-located st f (str (:v code) "\n"))))
-          ("def" "defonce") (swap! items conj (cf-located st f (cf-def-item st f xs)))
-          ("defn" "defn-")
-          (let [item (cf-defn-item st f xs)]
-            (when-not (:dead-function? f)
-              (swap! items conj (cf-located st f item))))
-          (swap! main-stmts conj (str "let _ = " (cf-expr st f (cf-empty-env)) ";")))))
-    (when (and invoke-main? (= :fn (get (:defs @st) "main")))
-      (swap! main-stmts conj "f_main(&[]);"))
+      (cf-in-source f (fn []
+          (let [xs (if (= :list (:k f)) (:v f) [])
+                h (cf-sym-name (first xs))]
+            (case h
+              "ns" nil
+              "defmacro" nil
+              "rust/item"
+              (let [code (get xs 1)]
+                (when-not (and (= 2 (count xs)) (= :str (:k code)))
+                  (cf-err f "rust/item needs one literal Rust string"))
+                (swap! items conj (cf-located st f (str (:v code) "\n"))))
+              ("def" "defonce") (swap! items conj (cf-located st f (cf-def-item st f xs)))
+              ("defn" "defn-")
+              (let [item (cf-defn-item st f xs)]
+                (when-not (:dead-function? f)
+                  (swap! items conj (cf-located st f item))))
+              (swap! main-stmts conj (str "let _ = " (cf-expr st f (cf-empty-env)) ";")))))))
+    (cond
+      (and (:project-entry @st) (= :fn (get (:defs @st) "-main")))
+      (swap! main-stmts conj
+             (str "f_" (cf-munge "-main")
+                  "(&std::env::args().skip(1).map(|arg| s(&arg)).collect::<Vec<_>>());"))
+      (and invoke-main? (= :fn (get (:defs @st) "main")))
+      (swap! main-stmts conj "f_main(&[]);")
+      (:project-entry @st)
+      (cf-in-source (:entry-form @st)
+                    (fn [] (cf-err (:entry-form @st) "entry namespace must define -main or main"))))
     (str (apply str @items)
          "\nfn __clj_main() {\n"
          (apply str (map (fn [s] (str "    " s "\n")) @main-stmts))
@@ -300,7 +321,14 @@
 ;; Expressions
 
 (defn cf-expr [st f env]
-  (cf-located st f (cf-expr-code st f env)))
+  (let [code (cf-expr-code st f env)
+        file (or (:source-file *cf-form-origin*) (:file *cf-form-origin*))]
+    (cf-located st f
+      (if file
+        (str "{ let _clj_source = clj_source(" (rust-str file) ", "
+             (rust-str (:namespace *cf-form-origin*)) ", " (:line f) ", "
+             (get f :column 1) "); " code " }")
+        code))))
 
 (defn cf-located [st f code]
   (if (:mapped @st)
@@ -313,6 +341,7 @@
     :bool (str "V::Bool(" (:v f) ")")
     :int (str "V::Int(" (:v f) "i64)")
     :float (str "V::Float(" (rust-float (:v f)) "f64)")
+    :ratio (let [[p q] (:v f)] (str "ratio(" p "i128, " q "i128)"))
     :str (str "s(" (rust-str (:v f)) ")")
     :char (str "V::Char(" (rust-char (:v f)) ")")
     :kw (str "kw(" (rust-str (:v f)) ")")
@@ -1046,22 +1075,25 @@
                       body2)]
     (cf-form :list (vec items) (:line f))))
 
-(defn cf-macro-source? [f]
-  (and (= :list (:k f))
-       (let [head (cf-sym-name (first (:v f)))]
-         (or (= head "defmacro") (= head "ns")))))
+(defn cf-compile-forms [forms input invoke-main? mapped? project?]
+  (let [entry-form (when project?
+                     (last (filter (fn [f]
+                                     (and (= input (:file f)) (= :list (:k f))
+                                          (= "ns" (cf-sym-name (first (:v f))))))
+                                   forms)))
+        st (cf-new)]
+    (swap! st assoc :mapped mapped? :repl (not invoke-main?)
+           :project-entry project? :entry-form entry-form)
+    (cf-compile-program st forms invoke-main?)))
 
 (defn cf-compile-source
   ([src input invoke-main? mapped?]
    (cf-compile-source src input invoke-main? mapped? false))
   ([src input invoke-main? mapped? dce?]
+   (cf-compile-source src input invoke-main? mapped? dce? nil))
+  ([src input invoke-main? mapped? dce? project-roots]
    (let [request [src input invoke-main? mapped? dce?]]
      (when-not (spec/valid? ::compile-request request)
        (throw (str "invalid compile request\n" (spec/explain-str ::compile-request request)))))
-   (let [read-forms (read-all src)
-         forms (if (or dce? (some cf-macro-source? read-forms))
-                 (expand-macros src input dce? invoke-main?)
-                 read-forms)
-         st (cf-new)]
-     (swap! st assoc :mapped mapped? :repl (not invoke-main?))
-     (cf-compile-program st forms invoke-main?))))
+   (cf-compile-forms (expand-macros src input dce? invoke-main? project-roots)
+                     input invoke-main? mapped? (some? project-roots))))

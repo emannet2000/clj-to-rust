@@ -18,3 +18,7 @@
 /target/
 /cljd2rust
 *.sw?
+
+/selfhost/hello-app/hello
+
+/selfhost/hello-app/main.rs

@@ -418,6 +418,7 @@ impl Compiler {
             K::Bool(b) => format!("V::Bool({})", b),
             K::Int(i) => format!("V::Int({}i64)", i),
             K::Float(x) => format!("V::Float({:?}f64)", x),
+            K::Ratio(p, q) => format!("ratio({p}i128, {q}i128)"),
             K::Str(s) => format!("s({:?})", s),
             K::Char(c) => format!("V::Char({:?})", c),
             K::Kw(k) => format!("kw({:?})", k),

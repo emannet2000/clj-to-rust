@@ -17,6 +17,11 @@
     "  clj2rust <input.clj> --stdout"
     "  clj2rust - --stdout"
     "  clj2rust --repl"
+    "  clj2rust lein compile [-f project.clj] [-o output.rs]"
+    "  clj2rust lein check [-f project.clj] [--json] [--watch]"
+    "  clj2rust lein deps [--tree] [-f project.clj]"
+    "  clj2rust lein test [-f project.clj]"
+    "  clj2rust lein new <name> [directory]"
     ""
     "Options:"
     "  -o, --output <file>   Write Rust to <file>"
@@ -103,6 +108,233 @@
 (defn rust-program [source input invoke-main? mapped? dce?]
   (str header runtime-source "\n" (cf-compile-source source input invoke-main? mapped? dce?)))
 
+(def lein-usage
+  (str "Usage: clj2rust lein compile [-f project.clj] [-o output.rs]\n"
+       "       clj2rust lein check [-f project.clj] [--json] [--watch]\n"
+       "       clj2rust lein deps [--tree] [-f project.clj]\n"
+       "       clj2rust lein test [-f project.clj]\n"
+       "       clj2rust lein new <name> [directory]"))
+
+(defn lein-options [args]
+  (loop [remaining args opts {:project "project.clj"}]
+    (if (empty? remaining)
+      opts
+      (let [[flag value & more] remaining
+            key (case flag "-f" :project "-o" :output "--json" :json "--watch" :watch "--tree" :tree nil)]
+        (when-not key (throw (str "unknown lein option: " flag)))
+        (if (contains? #{:json :watch :tree} key)
+          (recur (rest remaining) (assoc opts key true))
+          (do
+            (when (or (nil? value) (str/starts-with? value "-"))
+              (throw (str "missing value after " flag)))
+            (recur more (assoc opts key value))))))))
+
+(defn lein-project [path]
+  (let [forms (read-all (slurp path))
+        form (first forms)
+        [head name version & options] (:v form)]
+    (when-not (and (= 1 (count forms)) (= :list (:k form))
+                   (= "defproject" (cf-sym-name head)) (= :sym (:k name))
+                   (= :str (:k version)) (even? (count options)))
+      (throw (str path ": expected one (defproject name \"version\" ...) form")))
+    (reduce (fn [config [key value]]
+              (when-not (= :kw (:k key))
+                (throw (str path ": expected a keyword project option")))
+              (assoc config (:v key) value))
+            {} (partition 2 options))))
+
+(defn lein-relative [manifest path]
+  (let [slash (str/last-index-of manifest "/")
+        parent (if (some? slash) (subs manifest 0 (inc slash)) "")]
+    (if (str/starts-with? path "/") path (str parent path))))
+
+(defn lein-paths [manifest config key default]
+  (if-let [option (get config key)]
+    (do
+      (when-not (and (= :vector (:k option))
+                     (every? (fn [f] (and (= :str (:k f)) (seq (:v f)))) (:v option)))
+        (throw (str manifest ": line " (:line option) ": :" key " requires a vector of paths")))
+      (mapv (fn [f] (lein-relative manifest (:v f))) (:v option)))
+    (mapv (fn [path] (lein-relative manifest path)) default)))
+
+(defn lein-collect [path ancestry visited watched]
+  (swap! watched conj path)
+  (let [[manifest identity] (project-manifest path)]
+    (swap! watched conj manifest)
+    (when (some (fn [entry] (= identity (second entry))) ancestry)
+      (throw (str "local project dependency cycle: "
+                  (str/join " -> " (conj (mapv first ancestry) manifest)))))
+    (if (contains? @visited identity)
+      {:manifest manifest :shared (get @visited identity)}
+      (let [config (lein-project manifest)
+            roots (lein-paths manifest config "source-paths" ["src"])
+            dependencies (lein-paths manifest config "local-dependencies" [])]
+        (swap! watched into roots)
+        (doseq [key ["dependencies" "plugins" "profiles"]]
+          (let [option (get config key)]
+            (when (and option (not (and (contains? #{:vector :map} (:k option))
+                                        (empty? (:v option)))))
+              (throw (str manifest ": :" key " is unsupported")))))
+        (when (empty? roots)
+          (throw (str manifest ": :source-paths requires at least one directory")))
+        (let [nested (mapv (fn [dependency]
+                             (try
+                               (lein-collect dependency (conj ancestry [manifest identity]) visited watched)
+                               (catch Exception error
+                                 (throw (str error "\n  local dependency of " manifest)))))
+                           dependencies)]
+          (swap! visited assoc identity manifest)
+          {:config config :manifest manifest :roots (into roots (mapcat :roots nested))
+           :children nested})))))
+
+(defn lein-entry [{:keys [config manifest roots]}]
+  (let [main (cf-sym-name (get config "main"))]
+    (when-not (and main (re-matches #"[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*" main))
+      (throw (str manifest ": expected a namespace symbol for :main")))
+    (try
+      [(project-entry main roots) roots]
+      (catch Exception error
+        (throw (str manifest ": line " (:line (get config "main")) ": " error))))))
+
+(defn lein-new [args]
+  (let [[name directory & extra] args]
+    (when (or (seq extra) (nil? name)
+              (not (re-matches #"[a-z][a-z0-9]*(?:-[a-z0-9]+)*" name))
+              (and directory (empty? directory)))
+      (throw "usage: lein new <lowercase-hyphenated-name> [directory]"))
+    (let [namespace-path (str "src/" (str/replace name "-" "_"))
+          directory (or directory name)]
+      (project-scaffold
+       directory namespace-path
+       (str "(defproject " name " \"0.1.0\"\n  :main " name ".core)\n")
+       (str "(ns " name ".core\n  (:require [" name ".greeting :as greeting]))\n\n"
+            "(defn -main [& args]\n  (println (greeting/hello (first args))))\n")
+       (str "(ns " name ".greeting)\n\n"
+            "(defn hello [name]\n  (str \"Hello, \" (or name \"world\") \"!\"))\n"))
+      (println (str "Created " directory)))))
+
+(defn lein-namespaces [forms]
+  (vec (keep (fn [form]
+               (when (and (= :list (:k form)) (= "ns" (cf-sym-name (first (:v form))))
+                          (:namespace form))
+                 {:namespace (:namespace form) :file (:file form)}))
+             forms)))
+
+(defn lein-code [forms input manifest]
+  (let [paths (into {} (map (fn [{:keys [file]}] [file (project-source-path file manifest)])
+                            (lein-namespaces forms)))
+        normalized (mapv (fn [form] (assoc form :source-file (get paths (:file form)))) forms)]
+    (cf-compile-forms normalized input true false true)))
+
+(defn lein-compile-project [project watched]
+  (let [{:keys [manifest] :as graph} (lein-collect project [] (atom {}) watched)
+        [input roots] (lein-entry graph)
+        forms (expand-macros (slurp input) input false true roots)]
+    {:code (lein-code forms input manifest) :namespaces (lein-namespaces forms)}))
+
+(defn lein-check-once [project watched]
+  (try
+    (let [result (lein-compile-project project watched)]
+      {:ok true :namespaces (:namespaces result) :diagnostics []})
+    (catch Exception error
+      {:ok false :namespaces [] :diagnostics [(project-diagnostic error)]})))
+
+(defn lein-print-check [result json?]
+  (if json?
+    (println (project-json result))
+    (if (:ok result)
+      (doseq [{:keys [namespace file]} (:namespaces result)]
+        (println (str namespace " -> " file)))
+      (doseq [diagnostic (:diagnostics result)]
+        (eprintln (str "clj2rust: " (:message diagnostic)))))))
+
+(defn lein-watch [project json?]
+  (let [watched (atom #{project})]
+    (loop []
+      (let [[paths snapshot result]
+            (loop [paths @watched]
+              (let [snapshot (project-snapshot (vec paths))
+                    result (do (reset! watched #{project}) (lein-check-once project watched))]
+                (if (= paths @watched)
+                  [paths snapshot result]
+                  (recur @watched))))]
+        (lein-print-check result json?)
+        (let [paths (vec paths)]
+          (loop []
+            (when (= snapshot (project-snapshot paths))
+              (project-pause)
+              (recur))))
+        (recur)))))
+
+(defn lein-print-tree [node indent]
+  (println (str indent (:manifest node) (when-let [first-path (:shared node)] (str " [shared] -> " first-path))))
+  (doseq [child (:children node)]
+    (lein-print-tree child (str indent "  "))))
+
+(def lein-test-library
+  "(ns clojure.test)
+(defmacro deftest [name & body] `(defn ~name [] ~@body))
+(defmacro testing [label & body] `(do ~@body))
+(defmacro is
+  ([form] `(if ~form true (throw \"assertion failed\")))
+  ([form message] `(if ~form true (throw (str \"assertion failed: \" ~message)))))")
+
+(defn lein-test-source [specs]
+  (let [indexed (map-indexed vector specs)
+        requires (map (fn [[index [namespace _]]] (str " [" namespace " :as t" index "]")) indexed)
+        calls (mapcat (fn [[index [namespace tests]]]
+                        (map (fn [test]
+                               (str " (if (project-test-case \"" namespace "/" test "\" t" index "/" test ") 0 1)"))
+                             tests))
+                      indexed)]
+    (str "(ns clj2rust-project-test-runner (:require" (apply str requires) "))\n"
+         "(defn main [] (let [failures (+" (apply str calls) ")]"
+         " (println \"Tests:\" " (count calls) " \"Failures:\" failures)"
+         " (when (pos? failures) (exit 1))))\n")))
+
+(defn lein-test [project]
+  (let [{:keys [manifest config roots]} (lein-collect project [] (atom {}) (atom #{}))
+        test-paths (lein-paths manifest config "test-paths" ["test"])
+        specs (project-test-specs test-paths)]
+    (if (empty? specs)
+      (do (println "Tests: 0 Failures: 0") 0)
+      (project-test-workspace
+       lein-test-library
+       (fn [directory]
+         (let [input (str directory "/runner.clj")
+               source (lein-test-source specs)
+               roots (into (conj roots directory) test-paths)]
+           (spit input source)
+           (let [forms (expand-macros source input false true roots)
+                 code (lein-code forms input manifest)]
+             (project-test-run directory manifest (str header runtime-source "\n" code)))))))))
+
+(defn lein-command [args]
+  (let [command (first args)
+        options (rest args)]
+    (cond
+      (or (= args ["--help"]) (= options ["--help"])) (println lein-usage)
+      (= command "new") (lein-new options)
+      (contains? #{"compile" "check" "deps" "test"} command)
+      (let [{:keys [project output json watch tree]} (lein-options options)]
+        (when (or (and output (not= command "compile"))
+                  (and (or json watch) (not= command "check"))
+                  (and tree (not= command "deps")))
+          (throw (str "invalid option for lein " command)))
+        (case command
+          "check" (if watch
+                    (lein-watch project json)
+                    (let [result (lein-check-once project (atom #{}))]
+                      (lein-print-check result json)
+                      (when-not (:ok result) (exit 1))))
+          "deps" (lein-print-tree (lein-collect project [] (atom {}) (atom #{})) "")
+          "test" (let [status (lein-test project)]
+                   (when (not= status 0) (exit status)))
+          "compile" (let [code (:code (lein-compile-project project (atom #{})))
+                          program (str header runtime-source "\n" code)]
+                      (if output (spit output program) (print program)))))
+      :else (throw lein-usage))))
+
 (defn repl-read [source]
   (try
     (let [r (rd-new source)]
@@ -137,6 +369,7 @@
     (cond
       (= ["--runtime-source"] (argv)) (print runtime-source)
       (= ["--repl"] (argv)) (clj-repl repl-read repl-compile)
+      (= "lein" (first (argv))) (lein-command (rest (argv)))
       :else
       (let [opts (parse-args (argv))]
         (when (some? opts)

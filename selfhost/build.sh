@@ -110,3 +110,5 @@ for bin in "${bins[@]}"; do
   bash tests/rust-interop.sh "$bin"
   echo "ok: CLI ($(basename "$bin"))"
 done
+
+bash tests/lein.sh ./stage2

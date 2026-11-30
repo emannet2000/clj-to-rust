@@ -13,6 +13,7 @@ pub enum K {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Ratio(i64, i64),
     Str(String),
     Char(char),
     Kw(String),
@@ -95,11 +96,15 @@ impl Reader {
 
     /// Next top-level form, or None at end of input.
     pub fn next_form(&mut self) -> Result<Option<Form>, String> {
-        self.skip_ws();
-        if self.peek().is_none() {
-            return Ok(None);
+        loop {
+            self.skip_ws();
+            if self.peek().is_none() {
+                return Ok(None);
+            }
+            if let Some(form) = self.read_elements(false)?.pop() {
+                return Ok(Some(form));
+            }
         }
-        self.read().map(Some)
     }
 
     pub fn position(&self) -> usize {
@@ -116,9 +121,70 @@ impl Reader {
                     self.bump();
                     return Ok(out);
                 }
-                Some(_) => out.push(self.read()?),
+                Some(_) => out.extend(self.read_elements(true)?),
             }
         }
+    }
+
+    fn read_elements(&mut self, in_collection: bool) -> Result<Vec<Form>, String> {
+        match self.chars.get(self.pos..self.pos + 2) {
+            Some(['#', '_']) => {
+                self.bump();
+                self.bump();
+                self.read_required()?;
+                return Ok(Vec::new());
+            }
+            Some(['#', '?']) => {}
+            _ => return self.read().map(|form| vec![form]),
+        }
+        self.bump();
+        self.bump();
+        let splice = self.peek() == Some('@');
+        if splice {
+            self.bump();
+            if !in_collection {
+                return self.err("splicing reader conditional requires an enclosing collection");
+            }
+        }
+        self.skip_ws();
+        if self.bump() != Some('(') {
+            return self.err("reader conditional requires a list of feature/form pairs");
+        }
+        let mut selected = None;
+        let mut fallback = None;
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(')') {
+                self.bump();
+                break;
+            }
+            let K::Kw(key) = self.read()?.k else {
+                return self.err("reader conditional feature must be a keyword");
+            };
+            self.skip_ws();
+            if matches!(self.peek(), None | Some(')')) {
+                return self.err("reader conditional requires feature/form pairs");
+            }
+            let form = self.read_elements(false)?.pop();
+            match key.as_str() {
+                "clj2rust" if selected.is_none() => selected = Some(form),
+                "default" if fallback.is_none() => fallback = Some(form),
+                _ => {}
+            }
+        }
+        let Some(form) = selected.or(fallback).flatten() else { return Ok(Vec::new()) };
+        if splice {
+            match form.k {
+                K::List(forms) | K::Vector(forms) => Ok(forms),
+                _ => self.err("splicing reader conditional requires a list or vector"),
+            }
+        } else {
+            Ok(vec![form])
+        }
+    }
+
+    fn read_required(&mut self) -> Result<Form, String> {
+        self.next_form()?.ok_or_else(|| format!("line {}: unexpected end of input", self.line))
     }
 
     fn read(&mut self) -> Result<Form, String> {
@@ -153,29 +219,29 @@ impl Reader {
             }
             '\'' => {
                 self.bump();
-                K::Quote(Box::new(self.read()?))
+                K::Quote(Box::new(self.read_required()?))
             }
             '@' => {
                 self.bump();
-                K::Deref(Box::new(self.read()?))
+                K::Deref(Box::new(self.read_required()?))
             }
             '^' => {
                 // Metadata is accepted and ignored.
                 self.bump();
-                let _meta = self.read()?;
-                return self.read();
+                let _meta = self.read_required()?;
+                return self.read_required();
             }
             '`' => {
                 self.bump();
-                K::SyntaxQuote(Box::new(self.read()?))
+                K::SyntaxQuote(Box::new(self.read_required()?))
             }
             '~' => {
                 self.bump();
                 if self.peek() == Some('@') {
                     self.bump();
-                    K::UnquoteSplice(Box::new(self.read()?))
+                    K::UnquoteSplice(Box::new(self.read_required()?))
                 } else {
-                    K::Unquote(Box::new(self.read()?))
+                    K::Unquote(Box::new(self.read_required()?))
                 }
             }
             '#' => {
@@ -190,11 +256,6 @@ impl Reader {
                     Some('{') => {
                         self.bump();
                         K::Set(self.read_seq('}')?)
-                    }
-                    Some('_') => {
-                        self.bump();
-                        let _ = self.read()?;
-                        return self.read();
                     }
                     Some('"') => {
                         // #"re" reads as (re-pattern "re"); backslashes stay
@@ -321,6 +382,14 @@ fn parse_atom(tok: &str) -> Result<K, String> {
         || ((first == '-' || first == '+')
             && tok.chars().nth(1).map_or(false, |c| c.is_ascii_digit()));
     if numeric_start {
+        if let Some((p, q)) = tok.split_once('/') {
+            if let (Ok(p), Ok(q)) = (p.parse::<i64>(), q.parse::<i64>()) {
+                if q == 0 {
+                    return Err("ratio denominator is zero".into());
+                }
+                return Ok(K::Ratio(p, q));
+            }
+        }
         if let Ok(i) = tok.parse::<i64>() {
             return Ok(K::Int(i));
         }
